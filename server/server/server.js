@@ -5246,7 +5246,7 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                 void readBody(req).then(body => {
                     try {
                         const { key, installId, deviceName } = JSON.parse(body || '{}');
-                        const codeStr = String(key || '').trim();
+                        const codeStr = String(key || '').trim().replace(/^NM-/i, ''); // 1125 strip NM- prefix
                         const devId = String(installId || '').trim().slice(0, 64);
                         if (!codeStr || codeStr.length < 10 || !devId) {
                             res.writeHead(400, { 'Content-Type': 'application/json' });

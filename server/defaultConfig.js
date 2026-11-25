@@ -70,5 +70,19 @@ const config = {
     'artist.maxFetchPages': 20, // 歌手歌曲最大抓取页数
     'cache.namingPattern': 'simple', // 缓存命名规则
     'system.allowUnsafeVM': false, // 是否允许运行 VM 模式自定义源脚本
+    // [1124 商业化] 权益/档位骨架:tiers 留空=用 licenseEntitlement.js 默认占位;档位端型/权益/配额待拍板后在此覆盖
+    license: {
+        enabled: true,
+        // 配额拦截总开关:false=骨架期只判定不拒绝(不锁存量);true=超限返回 403。实例级上限 -1=不限。
+        enforce: {
+            enabled: false,
+            maxUsers: -1,       // 后台实例允许注册的账号总数(实例级)
+            publicGrant: -1,    // 公共曲库授权人数上限(实例级)
+            // 注册频率限制(防批量撞码/多开):骨架期默认关;开启后同一来源在 windowSec 窗口内注册尝试超 maxAttempts 返 429。
+            // 注:网关后取真实 IP 需在可信反代后解析 XFF;当前为粗粒度内存节流,重启清零。
+            registerRate: { enabled: false, windowSec: 60, maxAttempts: 5 },
+        },
+        tiers: {},
+    },
 };
 exports.default = config;

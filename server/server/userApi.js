@@ -582,6 +582,14 @@ async function callUserApiGetMusicUrl(source, songInfo, quality, clientUsername,
             candidates.push(api);
             userApiIds.add(api.info.id); // 兜底：确保后续不重复添加公开同名源
         }
+        else if (clientUsername && clientUsername !== 'default' && clientUsername !== 'open' && api.info.owner === '_local') {
+            // [音源优先级 2026-12-02] 登录用户可使用服务器音源（data/users/source/_local，后台维护）
+            if (!api.info.enabled)
+                continue;
+            if (Array.isArray(state.disabledSources) && state.disabledSources.includes(source))
+                continue;
+            candidates.push(api);
+        }
     }
     // === 实时按 order.json 对候选列表排序 ===
     // 不依赖 loadedApis 的 Map 插入顺序（部分 reload 后顺序会乱），
@@ -616,6 +624,18 @@ async function callUserApiGetMusicUrl(source, songInfo, quality, clientUsername,
         }
     }
     // =========================================
+    // [音源优先级 2026-12-02] 登录后优先服务器音源(_local)，再落到用户自定义源/公开源
+    const isLoggedInUser = !!(clientUsername && clientUsername !== 'default' && clientUsername !== 'open');
+    if (isLoggedInUser && candidates.length > 1) {
+        candidates.sort((a, b) => (b.info.owner === '_local' ? 1 : 0) - (a.info.owner === '_local' ? 1 : 0));
+        const seenIds = new Set();
+        candidates = candidates.filter((api) => {
+            if (seenIds.has(api.info.id))
+                return false;
+            seenIds.add(api.info.id);
+            return true;
+        });
+    }
     // === 排除已在当前请求中上报失败/失效的自定义源 ===
     if (Array.isArray(excludeApiSources) && excludeApiSources.length > 0) {
         const excludeSet = new Set(excludeApiSources.map(s => String(s).trim().toLowerCase()));
@@ -672,7 +692,7 @@ async function callUserApiGetMusicUrl(source, songInfo, quality, clientUsername,
                 attempts.push(att);
                 if (onProgress)
                     await onProgress(att);
-                return { url, type: quality, sourceName: api.info.name, sourceId: api.info.id, attempts, hasMoreSources: false };
+                return { url, type: quality, sourceName: api.info.name, sourceId: api.info.id, sourceOwner: api.info.owner, attempts, hasMoreSources: false };
             }
             catch (error) {
                 console.error(`[UserApi] ${api.info.name} 失败 (第 ${i + 1}/${maxRetries} 次) ${songCtx}:`, `音源日志：${error.message}`);
@@ -709,6 +729,7 @@ async function callUserApiGetMusicUrl(source, songInfo, quality, clientUsername,
                     type: quality,
                     sourceName: api.info.name,
                     sourceId: api.info.id,
+                    sourceOwner: api.info.owner,
                     attempts,
                     hasMoreSources: candidateIndex < candidates.length - 1
                 };
@@ -1006,7 +1027,8 @@ function isSourceSupported(source, clientUsername) {
             continue;
         }
         // 权限检查
-        if (api.info.owner === 'open' || (clientUsername && api.info.owner === clientUsername)) {
+        const isLoggedInUser = !!(clientUsername && clientUsername !== 'default' && clientUsername !== 'open');
+        if (api.info.owner === 'open' || (clientUsername && api.info.owner === clientUsername) || (isLoggedInUser && api.info.owner === '_local')) {
             return true;
         }
     }

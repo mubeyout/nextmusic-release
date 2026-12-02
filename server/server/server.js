@@ -61,6 +61,7 @@ const fileCache = __importStar(require("./fileCache"));
 const customMusicManager = __importStar(require("./customMusicManager"));
 const libraryAgg = __importStar(require("./libraryAgg")); // [v3.0 ⑧] 云曲库上传链路:传完即上墙(聚合失效+统计)
 const publicLibrary = __importStar(require("./publicLibrary")); // 公共曲库 v2(feature/public-library):吸收合并旧 sharedLib
+const coverProxy = require("./coverProxy"); // 封面直链代理透传(缓存/限流/重试/降级)
 const licenseEntitlement = __importStar(require("./licenseEntitlement")); // 权益/档位/端型两层门控骨架(1124 商业化)
 const licenseGuard = __importStar(require("./licenseGuard")); // 本地离线校验层:设备绑定/吊销名单(1124 商业化,不在线验签/不独立服务)
 const serverDownloadQueue = __importStar(require("./serverDownloadQueue"));
@@ -377,14 +378,18 @@ function scheduleSourceAutoUpdate() {
     setInterval(() => void gated(), RUN_MS);
 }
 const NM_MUSIC_AUTH_PATHS = new Set([
-    '/api/music/url', '/api/music/quality/size',
+    '/api/music/quality/size',
     '/api/music/download',
-]); // [lx166 laoban 0923] 分级:浏览免费(search/tipSearch/歌单/榜单/评论/歌词/热搜 全放开);取链与媒体代理仍需登录(音源=账号服务一部分) // [Gate 2026-09-14] 未登录禁止使用服务器音源(老板指令):musicSdk 全家桶 + 媒体代理
+]); // [老板 1127] 取链 /api/music/url 匿名放行:访客可直接播放,登录仅用于多端同步;download 保留 mediaLibAnon 防任意 URL 代理/SSRF。浏览(search/歌单/榜单/评论/歌词)本就全放开。
 // [v3.0 ⑧ 账号管理] 上次活跃(内存态:鉴权成功即刷新;重启清零,不做落盘)
 const userLastActive = new Map();
 // [1124 防无限使用] 注册频率节流(内存滑动窗口;重启清零;管理员直注册不参与)
 const registerAttempts = new Map();
 const registerClientKey = (req) => {
+    // [1125 B6] 优先取可信反代头(proxy.header,默认 x-real-ip);回落 XFF 首段,再 socket 地址。XFF 可伪造,仅在无可信反代头时使用
+    const proxyHeader = String((global.lx.config && global.lx.config['proxy.header']) || 'x-real-ip').toLowerCase();
+    const ph = req.headers[proxyHeader];
+    if (typeof ph === 'string' && ph.trim()) return 'ip:' + ph.trim();
     const xff = req.headers['x-forwarded-for'];
     if (typeof xff === 'string' && xff.trim()) return 'ip:' + xff.split(',')[0].trim();
     const addr = req.socket && req.socket.remoteAddress;
@@ -402,6 +407,15 @@ const registerRateHit = (req, cfg) => {
     registerAttempts.set(key, hits);
     return { ok: true, limited: false, remaining: max - hits.length };
 };
+// [1125 B5] 鉴权链路吊销拦截:已签发会话后续请求离线比对吊销名单,命中视为未鉴权;名单为空/比对异常不阻断存量
+const revokedDenied = (username) => {
+    if (!username) return false;
+    try {
+        const user = (global.lx.config.users || []).find(u => u.name === username);
+        const licenseKey = (user && user.licenseKey) || '';
+        return licenseGuard.isRevoked(loadRevoked(), { username, licenseKey });
+    } catch (e) { return false; }
+};
 const verifyUserAuth = (req, tokenOverride) => {
     const token = tokenOverride || req.headers['x-user-token'];
     if (token) {
@@ -409,7 +423,7 @@ const verifyUserAuth = (req, tokenOverride) => {
         const session = userSessions.get(token);
         if (session && Date.now() - session.createdAt <= USER_SESSION_TTL) {
             userLastActive.set(session.username, Date.now());
-            return session.username;
+            return revokedDenied(session.username) ? null : session.username;
         }
         // 2. 持久化 API Token 验证（全程走内存，不读磁盘）
         const persistentUsername = persistentTokens.get(token);
@@ -431,7 +445,7 @@ const verifyUserAuth = (req, tokenOverride) => {
                     const masked = `${meta.token.slice(0, 6)}...${meta.token.slice(-4)}`;
                     log4js_1.tokenLog.info(`API Token [${meta.name}] (${masked}) used by ${persistentUsername} from ${ip} to access ${req.url}`);
                     userLastActive.set(persistentUsername, Date.now());
-                    return persistentUsername;
+                    return revokedDenied(persistentUsername) ? null : persistentUsername;
                 }
                 else {
                     // 已过期，从内存缓存移除
@@ -783,6 +797,115 @@ const saveRevoked = () => {
   try { node_fs_1.default.writeFileSync(revokedPath(), JSON.stringify({ revoked: revokedCache || [] }, null, 2)); }
   catch (e) { console.error('Failed to save license-revoked.json', e); }
 };
+
+// ── [1125 轨1] 实例级 license 数据层骨架:服务级授权落本地 data,离线比对吊销名单;enforce 默认关,不挂强制门控 ──
+const instancePath = () => node_path_1.default.join(global.lx.dataPath, 'license-instance.json');
+let instanceCache = undefined;
+// 实例指纹:主机名 + 数据目录路径哈希;同数据目录重部署可复认(重部署特例口径,4.9.5 第6条)。
+const instanceFingerprint = () => {
+  const h = node_crypto_1.default.createHash('sha256');
+  h.update([node_os_1.default.hostname(), global.lx.dataPath || ''].join('|'));
+  return h.digest('hex').slice(0, 32);
+};
+const loadInstance = () => {
+  if (instanceCache !== undefined) return instanceCache;
+  try {
+    if (node_fs_1.default.existsSync(instancePath())) {
+      const raw = JSON.parse(node_fs_1.default.readFileSync(instancePath(), 'utf-8'));
+      instanceCache = raw && typeof raw === 'object' ? raw : null;
+    } else instanceCache = null;
+  } catch (e) { instanceCache = null; }
+  return instanceCache;
+};
+const saveInstance = () => {
+  try {
+    if (instanceCache == null) {
+      if (node_fs_1.default.existsSync(instancePath())) node_fs_1.default.unlinkSync(instancePath());
+      return;
+    }
+    node_fs_1.default.writeFileSync(instancePath(), JSON.stringify(instanceCache, null, 2));
+  } catch (e) { console.error('Failed to save license-instance.json', e); }
+};
+// 解析实例权益:无实例记录返回 null;吊销名单离线比对命中置 revoked=true(骨架期仅标注,不强制拒绝)。
+const resolveInstanceEntitlement = () => {
+  const inst = loadInstance();
+  if (!inst || !inst.licenseKey) return null;
+  const revoked = licenseGuard.isRevoked(loadRevoked(), { licenseKey: inst.licenseKey, username: '__instance__' });
+  const ent = licenseEntitlement.resolveEntitlement(inst, global.lx.config);
+  return Object.assign({}, ent, {
+    instanceId: inst.instanceId || '',
+    fingerprint: inst.fingerprint || instanceFingerprint(),
+    revoked,
+    boundAt: inst.boundAt || null,
+    source: 'instance',
+  });
+};
+// 实例激活离线校验落库:HTTP 端点与启动环境变量自动激活共用。
+// 返回 {ok, status, reason, ent};status 为建议 HTTP 状态码。
+const activateInstanceByKey = (codeRaw, deviceName) => {
+  const codeStr = String(codeRaw || '').trim().replace(/^NM-/i, '');
+  if (!codeStr || codeStr.length < 10) return { ok: false, status: 400, reason: '参数不完整' };
+  const pubkeyB64 = String(global.lx.config['license.pubkey'] || 'HyIqRVL7ag6xZtKb8+ZKFXuzokVjL3jBPt6ppzt/4qU=');
+  const payload = licenseActivateVerify(codeStr, pubkeyB64);
+  if (!payload) return { ok: false, status: 401, reason: '兑换码无效（签名校验未通过）' };
+  const tier = licenseEntitlement.TIER_IDS.includes(payload.tier) ? payload.tier : 'free';
+  const expMs = Number(payload.exp) || 0;
+  if (expMs > 0 && expMs <= Date.now()) return { ok: false, status: 401, reason: '兑换码已过期' };
+  if (licenseGuard.isRevoked(loadRevoked(), { licenseKey: codeStr, username: '__instance__' }))
+    return { ok: false, status: 403, reason: '该授权码已被吊销' };
+  const featPool = licenseEntitlement.FEATURE_CODES;
+  instanceCache = {
+    licenseKey: codeStr,
+    plan: tier,
+    planExpireAt: expMs > 0 ? expMs : null,
+    entitlements: Array.isArray(payload.entitlements) ? payload.entitlements.filter(f => typeof f === 'string' && featPool.includes(f)).slice(0, 50) : [],
+    clientTypes: Array.isArray(payload.clientTypes) ? payload.clientTypes.filter(x => licenseEntitlement.CLIENT_TYPES.includes(x)) : [],
+    instanceId: String(payload.instanceId || ''),
+    fingerprint: instanceFingerprint(),
+    deviceName: String(deviceName || '').slice(0, 60),
+    boundAt: Date.now(),
+    orderRef: String(payload.orderRef || ''),
+  };
+  saveInstance();
+  writeAudit('license.instance.activate', 'instance', '__instance__', { plan: tier, licenseKey: codeStr, fingerprint: instanceCache.fingerprint });
+  const instEnt = resolveInstanceEntitlement();
+  return { ok: true, ent: Object.assign({}, instEnt, { active: !instEnt.revoked }) };
+};
+// ── [1125 B17] 权益变更审计日志(本地 JSON 离线留痕;不联网;仅管理员只读) ──
+const auditPath = () => node_path_1.default.join(global.lx.dataPath, 'license-audit.json');
+let auditCache = null;
+const AUDIT_MAX = 500;
+const loadAudit = () => {
+  if (auditCache) return auditCache;
+  try {
+    if (node_fs_1.default.existsSync(auditPath())) {
+      const raw = JSON.parse(node_fs_1.default.readFileSync(auditPath(), 'utf-8'));
+      auditCache = Array.isArray(raw && raw.events) ? raw.events : [];
+    } else auditCache = [];
+  } catch (e) { auditCache = []; }
+  return auditCache;
+};
+const saveAudit = () => {
+  try { node_fs_1.default.writeFileSync(auditPath(), JSON.stringify({ events: auditCache || [] }, null, 2)); }
+  catch (e) { console.error('Failed to save license-audit.json', e); }
+};
+// 写一条审计;任何异常不阻断主业务流程
+const writeAudit = (action, actor, username, detail) => {
+  try {
+    const events = loadAudit();
+    events.push({
+      id: node_crypto_1.default.randomUUID ? node_crypto_1.default.randomUUID() : String(Date.now()) + '-' + events.length,
+      at: Date.now(),
+      action: String(action || '').slice(0, 40),
+      actor: String(actor || '').slice(0, 60),
+      username: String(username || '').slice(0, 60),
+      detail: detail == null ? '' : (typeof detail === 'string' ? detail.slice(0, 300) : JSON.stringify(detail).slice(0, 300)),
+    });
+    if (events.length > AUDIT_MAX) events.splice(0, events.length - AUDIT_MAX);
+    auditCache = events;
+    saveAudit();
+  } catch (e) { console.error('writeAudit failed', e); }
+};
 const genInviteCode = () => {
   const ABC = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let out = '';
@@ -796,6 +919,12 @@ const findValidInvite = (code) => {
   if (!code) return null;
   const list = loadInviteCodes();
   return list.find(c => c.code === code && !c.revoked && (c.uses || []).length < (c.maxUses || 1)) || null;
+};
+// 按码精确查记录(不过滤 revoked/uses 已满),供兑换端点区分「已在本账号激活(409)」与「码已用完(401)」。
+const lookupInviteByCode = (code) => {
+  if (!code) return null;
+  const list = loadInviteCodes();
+  return list.find(c => c.code === code) || null;
 };
 // ── 个人配额当前用量采集(1124;拿不到的项回 null,前端回退上限展示) ──
 const ACTIVE_TASK_STATUS = ['waiting', 'downloading', 'tagging'];
@@ -823,24 +952,12 @@ const collectUsage = async (username) => {
     const stats = fileCache.getCacheStats(username);
     usage.cacheMB = stats && stats.totalSize ? Math.round(stats.totalSize / 1024 / 1024) : 0;
   } catch (e) { usage.cacheMB = null; }
-  return usage;
-};
-// ── 爱发电订单留痕(1124 交易闭环骨架;仅落原始订单,不自动发货;plan_id→档位映射待拍板) ──
-const afdianOrdersPath = () => node_path_1.default.join(global.lx.dataPath, 'afdian-orders.json');
-let afdianOrdersCache = null;
-const loadAfdianOrders = () => {
-  if (afdianOrdersCache) return afdianOrdersCache;
+  // [1125 B23] 云空间已用 MB:接 publicLibrary.quotaInfo 已用字节折 MB;失败回 null 不阻断
   try {
-    if (node_fs_1.default.existsSync(afdianOrdersPath())) {
-      const raw = JSON.parse(node_fs_1.default.readFileSync(afdianOrdersPath(), 'utf-8'));
-      afdianOrdersCache = Array.isArray(raw && raw.orders) ? raw.orders : [];
-    } else afdianOrdersCache = [];
-  } catch (e) { afdianOrdersCache = []; }
-  return afdianOrdersCache;
-};
-const saveAfdianOrders = () => {
-  try { node_fs_1.default.writeFileSync(afdianOrdersPath(), JSON.stringify({ orders: afdianOrdersCache || [] }, null, 2)); }
-  catch (e) { console.error('Failed to save afdian-orders.json', e); }
+    const qi = publicLibrary.quotaInfo(username);
+    usage.cloudQuotaMB = qi && qi.usedBytes != null ? Math.round(qi.usedBytes / 1024 / 1024) : 0;
+  } catch (e) { usage.cloudQuotaMB = null; }
+  return usage;
 };
 // ── 用户头像:文件存 dataPath/avatars,用户配置内只留文件名 ──
 const AVATAR_MIME = { png: 'image/png', jpeg: 'image/jpeg', jpg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' };
@@ -858,6 +975,18 @@ const avatarUrlOf = (username) => {
     const user = (global.lx.config.users || []).find(u => u.name === username);
     return user && user.avatar ? '/api/user/avatar?t=' + Date.now() : null;
 };
+/** [1125 B22] 配置深合并:嵌套对象递归补齐默认,数组/标量直接覆盖;避免实例 config.js 整段冲掉 license.enforce 等子段默认 */
+const isPlainConfigObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
+const deepMergeConfig = (base, override) => {
+    if (isPlainConfigObj(base) && isPlainConfigObj(override)) {
+        const out = { ...base };
+        for (const k of Object.keys(override)) {
+            out[k] = deepMergeConfig(base[k], override[k]);
+        }
+        return out;
+    }
+    return override;
+};
 /** [新增] 服务器内部热重载数据 */
 const reloadServerData = async () => {
     log4js_1.startupLog.info('Hot-reloading server data (users and config)...');
@@ -867,10 +996,10 @@ const reloadServerData = async () => {
         try {
             delete require.cache[require.resolve(configPath)];
             const rootConfig = require(configPath);
-            // 合并除 users 以外的配置项
+            // 合并除 users 以外的配置项(嵌套对象深合并,保留未覆盖子段默认)
             for (const key of Object.keys(rootConfig)) {
                 if (key !== 'users') {
-                    global.lx.config[key] = rootConfig[key];
+                    global.lx.config[key] = deepMergeConfig(global.lx.config[key], rootConfig[key]);
                 }
             }
             // 如果有 WebDAV 同步实例，手动同步其配置
@@ -2379,12 +2508,14 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
             if (pathname === '/api/user/login' && req.method === 'POST') {
                 void readBody(req).then(body => {
                     try {
-                        const { username, password } = JSON.parse(body);
+                        const { username, password, clientType } = JSON.parse(body);
                         if (!username || !password) {
                             res.writeHead(400, { 'Content-Type': 'application/json' });
                             res.end(JSON.stringify({ success: false, message: 'Missing username or password' }));
                             return;
                         }
+                        // [1125 会话] 端型规范化;客户端未传时留 undefined(历史兼容,归并同账号未标注会话)
+                        const sessType = licenseEntitlement.CLIENT_TYPES.includes(clientType) ? clientType : undefined;
                         const user = global.lx.config.users.find((u) => u.name === username);
                         const ok = !!user && (user.password.startsWith('$2') ? require('bcryptjs').compareSync(password, user.password) : user.password === password); // [P1 安全债]bcrypt 校验,旧明文兑底
                         if (ok) {
@@ -2395,9 +2526,23 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                                 res.end(JSON.stringify({ success: false, message: '账号已被吊销，请联系管理员' }));
                                 return;
                             }
+                            // [1125 会话] 并发踢旧:同账号同端型同时在线仅 1 台,新登录踢掉旧短期会话;
+                            // 持久 API Token(persistentTokens)不受影响。两端型都明确且不同则保留;任一端型未标注按同型归并(待前端上报端型后严格细分)。
+                            let evicted = 0;
+                            for (const [tk, sess] of userSessions) {
+                                if (sess.username !== username) continue;
+                                const oldType = sess.clientType;
+                                if (oldType === sessType || !oldType || !sessType) {
+                                    userSessions.delete(tk);
+                                    evicted += 1;
+                                }
+                            }
                             const token = generateSessionId();
-                            userSessions.set(token, { username, createdAt: Date.now() });
+                            // [1125 授权来源] 用户条目持持久 licenseKey=持久授权;否则为账号会话派生的临时授权(下线收回,不替代持久设备授权)。
+                            const persistentAuth = !!(user && user.licenseKey);
+                            userSessions.set(token, { username, createdAt: Date.now(), clientType: sessType, persistent: persistentAuth });
                             persistSessions();
+                            if (evicted > 0) log4js_1.loginLog.info(`User ${username} kicked ${evicted} old session(s) on ${sessType || 'unknown-type'} from ${ip}`);
                             log4js_1.loginLog.info(`User token issued: ${username} from ${ip}`);
                             res.writeHead(200, { 'Content-Type': 'application/json' });
                             res.end(JSON.stringify({ success: true, token, username, avatar: avatarUrlOf(username) }));
@@ -2801,7 +2946,7 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                         // [核心逻辑] 如果是受限的公开用户，仅允许保存特定的 3 项设置
                         if (resolvedUsername === '_open' && global.lx.config['user.enablePublicRestriction']) {
                             const restrictedSettings = {};
-                            const allowedKeys = ['enableServerCache', 'enableServerLyricCache', 'serverCacheLocation', 'serverCacheNamingPattern', 'downloadConcurrency', 'enableRemaster', 'preferredQuality', 'enableOnlyDownloadMode', 'enablePublicSources', 'embedLyricToFile', 'preferServerCache'];
+                            const allowedKeys = ['enableServerCache', 'enableServerLyricCache', 'serverCacheLocation', 'serverCacheNamingPattern', 'downloadConcurrency', 'enableRemaster', 'preferredQuality', 'enableOnlyDownloadMode', 'enablePublicSources', 'embedLyricToFile', 'preferServerCache', 'cacheMode'];
                             allowedKeys.forEach(key => {
                                 if (settings[key] !== undefined)
                                     restrictedSettings[key] = settings[key];
@@ -2809,6 +2954,7 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                             settings = restrictedSettings;
                         }
                         node_fs_1.default.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
+                        try { fileCache.invalidateUserBoolSettings(resolvedUsername); } catch (e) { }
                         res.writeHead(200, { 'Content-Type': 'application/json' });
                         res.end(JSON.stringify({ success: true }));
                     }
@@ -3588,8 +3734,11 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                     }
                     username = verified;
                 }
-                const result = fileCache.checkCache({ name, singer, source, songmid, songId, quality, exactQuality }, username);
-                if (result && result.exists && username !== '_open' && username !== 'default') {
+                const cacheMode = fileCache.getCacheMode(username);
+                const result = cacheMode === 'link'
+                    ? fileCache.checkLinkRecord({ name, singer, source, songmid, songId, quality, exactQuality }, username)
+                    : fileCache.checkCache({ name, singer, source, songmid, songId, quality, exactQuality }, username);
+                if (cacheMode !== 'link' && result && result.exists && username !== '_open' && username !== 'default') {
                     const token = req.headers['x-user-token'];
                     if (token) {
                         result.url += `&token=${encodeURIComponent(token)}`;
@@ -3733,9 +3882,9 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
             }
             // 3. Trigger Download
             if (pathname === '/api/music/cache/download' && req.method === 'POST') {
-                void readBody(req).then(body => {
+                void readBody(req).then(async body => {
                     try {
-                        const { songInfo, url, quality, enableOnlyDownloadMode, namingPattern, cacheLyric, embedLyric, requestedSource, downloadSource, sourceName } = JSON.parse(body);
+                        const { songInfo, url, quality, enableOnlyDownloadMode, manual, namingPattern, cacheLyric, embedLyric, requestedSource, downloadSource, sourceName } = JSON.parse(body);
                         if (!songInfo || !url) {
                             res.writeHead(400);
                             res.end('Missing params');
@@ -3771,6 +3920,29 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                                     global.lx.config['cache.namingPattern'] = normalizedNamingPattern;
                             }
                         }
+                        // [1125 B8] 缓存档位上限判定;enforce 关闭时只判定不拦截(不锁存量);付费档配额占位为空=不限
+                        const licEnforceCache = (global.lx.config.license && global.lx.config.license.enforce) || {};
+                        const cacheUser = (global.lx.config.users || []).find(u => u.name === username) || null;
+                        const cacheEnt = licenseEntitlement.resolveEntitlement(cacheUser, global.lx.config);
+                        const cacheStatsNow = fileCache.getCacheStats(username);
+                        const cacheNowMB = cacheStatsNow && cacheStatsNow.totalSize ? Math.round(cacheStatsNow.totalSize / 1024 / 1024) : 0;
+                        const cacheCheck = licenseEntitlement.quotaCheck(cacheEnt, 'cacheMB', cacheNowMB);
+                        if (licEnforceCache.enabled && !cacheCheck.ok) {
+                            res.writeHead(403, { 'Content-Type': 'application/json' });
+                            res.end(JSON.stringify({ success: false, code: 'QUOTA_EXCEEDED', message: cacheCheck.message }));
+                            return;
+                        }
+                        const cacheMode = fileCache.getCacheMode(username);
+                        // [1202 老板令] 手动下载(manual)必须落音频文件,不受「缓存方式=链接」影响;
+                        // 缓存方式只约束播放自动缓存: link=只存取链记录, file=音频落盘。
+                        const isManual = manual === true || manual === 'true';
+                        if (cacheMode === 'link' && !isManual) {
+                            fileCache.saveLinkRecord(username, songInfo, url, { requestedSource, downloadSource, sourceName }, null);
+                            console.log('[Cache] Auto link record saved:', songInfo.name, '->', username);
+                            res.writeHead(200, { 'Content-Type': 'application/json' });
+                            res.end(JSON.stringify({ success: true, mode: 'link', message: '已保存歌曲链接（缓存方式=歌曲链接，未下载音频）' }));
+                            return;
+                        }
                         const songKey = fileCache.normalizeSongId(songInfo) + '_' + (quality || 'unknown');
                         console.log(`[Cache] Registering active task: ${songKey} for user: "${username}"`);
                         const controller = new AbortController();
@@ -3780,7 +3952,7 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                             fileCache.activeTasks.set(username, userTasks);
                         }
                         userTasks.push({ songKey, controller });
-                        void fileCache.downloadAndCache(songInfo, url, quality, username, controller.signal, !!enableOnlyDownloadMode, cacheLyric !== false, embedLyric !== false, {
+                        const cacheTask = fileCache.downloadAndCache(songInfo, url, quality, username, controller.signal, !!enableOnlyDownloadMode, cacheLyric !== false, embedLyric !== false, {
                             requestedSource: requestedSource || songInfo.source,
                             downloadSource,
                             sourceName,
@@ -3805,8 +3977,22 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                                 }
                             }
                         });
-                        res.writeHead(200);
-                        res.end(JSON.stringify({ success: true, message: 'Download started' }));
+                        if (isManual) {
+                            try {
+                                await cacheTask;
+                                console.log(`[Cache] Manual download done: ${songInfo.name} for ${username}`);
+                                res.writeHead(200, { 'Content-Type': 'application/json' });
+                                res.end(JSON.stringify({ success: true, mode: 'file', message: '已缓存到云曲库' }));
+                            }
+                            catch (err) {
+                                console.error(`[Cache] Manual download failed: ${songInfo.name}`, err.message);
+                                res.writeHead(500, { 'Content-Type': 'application/json' });
+                                res.end(JSON.stringify({ success: false, message: `缓存失败：${err.message || err}` }));
+                            }
+                            return;
+                        }
+                        res.writeHead(200, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify({ success: true, mode: 'file', message: 'Download started' }));
                     }
                     catch (e) {
                         res.writeHead(500);
@@ -3923,6 +4109,7 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                 }
                 try {
                     const result = fileCache.clearAllCache(username);
+                    try { fileCache.clearLinkRecords(username); } catch (e) { }
                     res.writeHead(200, { 'Content-Type': 'application/json' });
                     res.end(JSON.stringify({ success: true, data: result }));
                 }
@@ -3970,6 +4157,30 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                 return;
             }
             // 7. Get Detailed Cache List
+            if (pathname === '/api/music/cache/links' && req.method === 'GET') {
+                const reqUsername = req.headers['x-user-name'] || '';
+                const isPublic = !reqUsername || reqUsername === 'default';
+                let linkUser = '_open';
+                if (!isPublic) {
+                    const verified = (0, exports.verifyUserAuth)(req);
+                    if (!verified) {
+                        res.writeHead(401, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify({ success: false, message: 'Unauthorized' }));
+                        return;
+                    }
+                    linkUser = verified;
+                }
+                try {
+                    const items = typeof fileCache.listLinkRecords === 'function' ? fileCache.listLinkRecords(linkUser) : [];
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ success: true, count: items.length, items }));
+                }
+                catch (e) {
+                    res.writeHead(500, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ success: false, message: e.message }));
+                }
+                return;
+            }
             if (pathname === '/api/music/cache/list' && req.method === 'GET') {
                 const targetUserParam = urlObj.searchParams.get('user');
                 const reqUsername = targetUserParam || req.headers['x-user-name'] || '';
@@ -4415,16 +4626,27 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                 }
                 let coverOwner = verified;
                 if (libParamC === 'public') {
-                    // [v2.2 多源] src=<sourceId>:本地源封面→owner 路由;远程源无嵌入封面(不下载远端文件读 ID3,P1)→404 占位
+                    // [v2.2 多源] src=<sourceId>:本地源封面→owner 路由;远程源→先查索引已存封面直链,命中走封面代理透传,无直链→404 占位
                     const srcParamC = urlObj.searchParams.get('src');
                     if (srcParamC) {
                         const rsC = publicLibrary.resolveSourceStream(srcParamC);
-                        if (!rsC || rsC.kind !== 'local') {
+                        if (!rsC) {
                             res.writeHead(404);
                             res.end('Not Found');
                             return;
                         }
-                        coverOwner = rsC.owner;
+                        if (rsC.kind === 'local') {
+                            coverOwner = rsC.owner;
+                        } else {
+                            const remoteCover = publicLibrary.findRemoteCoverUrl(srcParamC, filename);
+                            if (remoteCover) {
+                                await coverProxy.proxyCoverImage(res, remoteCover);
+                                return;
+                            }
+                            res.writeHead(404);
+                            res.end('Not Found');
+                            return;
+                        }
                     }
                     else {
                         coverOwner = publicLibrary.PUBLIC_OWNER;
@@ -5160,6 +5382,46 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                 return;
             }
             // [1124 商业化] 当前登录用户权益(档位/端型/功能/配额)——两层门控骨架,只读查询
+            if (pathname === '/api/license/instance' && req.method === 'GET') {
+                // 轨1 服务级实例状态:不要求用户登录;骨架期 enforce 默认关,仅回传实例权益与吊销标注。
+                const instEnt = resolveInstanceEntitlement();
+                const enforce = !!(global.lx.config && global.lx.config.license && global.lx.config.license.enforce && global.lx.config.license.enforce.enabled);
+                const data = instEnt
+                    ? Object.assign({}, instEnt, { active: !instEnt.revoked })
+                    : { plan: 'free', active: false, enforce, source: 'instance', fingerprint: instanceFingerprint() };
+                res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache, no-store, must-revalidate' });
+                res.end(JSON.stringify({ success: true, data }));
+                return;
+            }
+            // [1126 轨1] 实例激活:服务级 license 绑本机实例指纹,离线本地落库;不占设备位、不写设备绑定表。
+            if (pathname === '/api/license/instance/activate' && req.method === 'POST') {
+                void readBody(req).then(body => {
+                    try {
+                        const parsed = JSON.parse(body || '{}');
+                        const r = activateInstanceByKey(parsed.key, parsed.deviceName);
+                        if (!r.ok) {
+                            res.writeHead(r.status || 401, { 'Content-Type': 'application/json' });
+                            res.end(JSON.stringify({ ok: false, reason: r.reason }));
+                            return;
+                        }
+                        res.writeHead(200, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify({ ok: true, data: r.ent }));
+                    } catch (e) {
+                        res.writeHead(500, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify({ ok: false, reason: e.message }));
+                    }
+                });
+                return;
+            }
+            // [1126 轨1] 解绑本机实例 license(清空实例记录;不影响设备绑定表)。
+            if (pathname === '/api/license/instance/deactivate' && req.method === 'POST') {
+                instanceCache = null;
+                saveInstance();
+                writeAudit('license.instance.deactivate', 'instance', '__instance__', {});
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: true }));
+                return;
+            }
             if (pathname === '/api/license/entitlement' && req.method === 'GET') {
                 const verifiedLic = (0, exports.verifyUserAuth)(req);
                 if (!verifiedLic) {
@@ -5168,7 +5430,20 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                     return;
                 }
                 const licUser = (global.lx.config.users || []).find(u => u.name === verifiedLic) || null;
-                const ent = licenseEntitlement.resolveEntitlement(licUser, global.lx.config);
+                const persistentAuth = !!(licUser && licUser.licenseKey);
+                let ent = licenseEntitlement.resolveEntitlement(licUser, global.lx.config);
+                // [1126 轨1 派生] 账号无持久 licenseKey 时,若当前后台实例为未吊销 Pro,账号继承实例权益。
+                // 临时派生:实例解绑 / 降级 / 吊销后即收回,不写入账号条目;实例为 free 或已吊销则不继承。
+                let authSource = persistentAuth ? 'persistent' : 'temporary';
+                if (!persistentAuth) {
+                    const instEnt = resolveInstanceEntitlement();
+                    if (instEnt && !instEnt.revoked && instEnt.plan && instEnt.plan !== 'free') {
+                        ent = Object.assign({}, instEnt);
+                        authSource = 'instance';
+                    }
+                }
+                ent.persistent = persistentAuth;
+                ent.authSource = authSource;
                 collectUsage(verifiedLic).then(usage => {
                     ent.usage = usage;
                     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache, no-store, must-revalidate' });
@@ -5196,18 +5471,30 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                             res.end(JSON.stringify({ success: false, message: '授权码不能为空' }));
                             return;
                         }
-                        const inv = findValidInvite(trimmed);
-                        if (!inv) {
+                        const codeRec = lookupInviteByCode(trimmed);
+                        if (!codeRec) {
                             res.writeHead(401, { 'Content-Type': 'application/json' });
-                            res.end(JSON.stringify({ success: false, message: '授权码无效、已使用或已吊销' }));
+                            res.end(JSON.stringify({ success: false, message: '授权码无效' }));
                             return;
                         }
-                        const already = (inv.uses || []).some(u => u.username === verifiedR);
+                        if (codeRec.revoked) {
+                            res.writeHead(401, { 'Content-Type': 'application/json' });
+                            res.end(JSON.stringify({ success: false, message: '该授权码已被吊销' }));
+                            return;
+                        }
+                        const already = (codeRec.uses || []).some(u => u.username === verifiedR);
                         if (already) {
                             res.writeHead(409, { 'Content-Type': 'application/json' });
                             res.end(JSON.stringify({ success: false, message: '该授权码已在当前账号激活' }));
                             return;
                         }
+                        const maxUses = codeRec.maxUses || 1;
+                        if ((codeRec.uses || []).length >= maxUses) {
+                            res.writeHead(401, { 'Content-Type': 'application/json' });
+                            res.end(JSON.stringify({ success: false, message: '授权码已用完' }));
+                            return;
+                        }
+                        const inv = codeRec;
                         const idx = (global.lx.config.users || []).findIndex(u => u.name === verifiedR);
                         if (idx === -1) {
                             res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -5231,6 +5518,7 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                         inv.uses.push({ username: verifiedR, at: Date.now() });
                         saveUsers();
                         saveInviteCodes();
+                        writeAudit('license.redeem', verifiedR, verifiedR, { plan: codePlan, licenseKey: trimmed, orderRef: codeOrderRef, entitlements: codeEntitlements });
                         const newEnt = licenseEntitlement.resolveEntitlement(user, global.lx.config);
                         res.writeHead(200, { 'Content-Type': 'application/json' });
                         res.end(JSON.stringify({ success: true, data: newEnt }));
@@ -5245,7 +5533,8 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
             if (pathname === '/api/license/activate' && req.method === 'POST') {
                 void readBody(req).then(body => {
                     try {
-                        const { key, installId, deviceName } = JSON.parse(body || '{}');
+                        const parsed = JSON.parse(body || '{}');
+                        const { key, installId, deviceName, username } = parsed;
                         const codeStr = String(key || '').trim().replace(/^NM-/i, ''); // 1125 strip NM- prefix
                         const devId = String(installId || '').trim().slice(0, 64);
                         if (!codeStr || codeStr.length < 10 || !devId) {
@@ -5253,6 +5542,10 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                             res.end(JSON.stringify({ ok: false, reason: '参数不完整' }));
                             return;
                         }
+                        // 端型枚举校验;缺省兜底 desktop(兼容旧客户端)。
+                        let clientType = String(parsed.clientType || '').trim();
+                        if (!licenseEntitlement.CLIENT_TYPES.includes(clientType)) clientType = 'desktop';
+                        const actUser = String(username || '').trim().slice(0, 60);
                         const pubkeyB64 = String(global.lx.config['license.pubkey'] || 'HyIqRVL7ag6xZtKb8+ZKFXuzokVjL3jBPt6ppzt/4qU=');
                         const payload = licenseActivateVerify(codeStr, pubkeyB64);
                         if (!payload) {
@@ -5260,10 +5553,12 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                             res.end(JSON.stringify({ ok: false, reason: '兑换码无效（签名校验未通过）' }));
                             return;
                         }
-                        const tier = payload.tier;
-                        if (tier !== 'pro' && tier !== 'family' && tier !== 'm1_beta' && tier !== 'trial') {
-                            res.writeHead(401, { 'Content-Type': 'application/json' });
-                            res.end(JSON.stringify({ ok: false, reason: '不支持的授权类型' }));
+                        // 对齐新四档 free/tier2/tier3/tier4;旧枚举兜底 free。
+                        const tier = licenseEntitlement.TIER_IDS.includes(payload.tier) ? payload.tier : 'free';
+                        const ent = licenseEntitlement.resolveEntitlement({ plan: tier }, global.lx.config);
+                        if (!licenseEntitlement.canAccessClient(ent, clientType)) {
+                            res.writeHead(403, { 'Content-Type': 'application/json' });
+                            res.end(JSON.stringify({ ok: false, reason: '该端型未在当前档位开放，请升级档位' }));
                             return;
                         }
                         const expMs = Number(payload.exp) || 0;
@@ -5273,28 +5568,50 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                             return;
                         }
                         const revoked = loadRevoked();
-                        if (licenseGuard.isRevoked(revoked, { licenseKey: codeStr })) {
+                        if (licenseGuard.isRevoked(revoked, { licenseKey: codeStr, username: actUser })) {
                             res.writeHead(403, { 'Content-Type': 'application/json' });
                             res.end(JSON.stringify({ ok: false, reason: '该授权码已被吊销' }));
                             return;
                         }
                         const bindings = loadBindings();
                         const exist = licenseGuard.findBinding(bindings, codeStr, devId);
-                        const deviceCap = tier === 'family' ? 30 : 5;
-                        if (!exist && licenseGuard.countBindings(codeStr, bindings) >= deviceCap) {
-                            res.writeHead(409, { 'Content-Type': 'application/json' });
-                            res.end(JSON.stringify({ ok: false, reason: '设备数已达上限（' + deviceCap + ' 台）' }));
+                        // 设备位按端型细分(hd/tv 共享池);-1=不限,0=该端不开放。
+                        const cap = licenseEntitlement.getDeviceCap(ent, clientType);
+                        if (!exist && cap === 0) {
+                            res.writeHead(403, { 'Content-Type': 'application/json' });
+                            res.end(JSON.stringify({ ok: false, reason: '该端型不支持设备绑定' }));
                             return;
                         }
+                        if (!exist && cap > 0) {
+                            const used = licenseGuard.countBindingsByType(codeStr, bindings, clientType);
+                            if (used >= cap) {
+                                res.writeHead(409, { 'Content-Type': 'application/json' });
+                                res.end(JSON.stringify({ ok: false, reason: '设备数已达上限（' + cap + ' 台），请先解绑旧设备或升级档位' }));
+                                return;
+                            }
+                        }
                         if (!exist) {
-                            bindings.push(licenseGuard.normalizeBinding({ licenseKey: codeStr, username: '', deviceId: devId, clientType: String(deviceName || '').slice(0, 40) }));
+                            bindings.push(licenseGuard.normalizeBinding({
+                                licenseKey: codeStr, username: actUser, deviceId: devId,
+                                clientType, deviceName: String(deviceName || '').slice(0, 60),
+                            }));
                             saveBindings();
                         } else {
                             exist.lastSeenAt = Date.now();
+                            exist.seenCount = (Number(exist.seenCount) || 0) + 1;
+                            if (clientType && !exist.clientType) exist.clientType = clientType;
+                            if (actUser && !exist.username) exist.username = actUser;
                             saveBindings();
                         }
+                        writeAudit('license.activate', 'rn-activate', actUser, { tier, clientType, deviceId: devId, bound: !exist });
                         res.writeHead(200, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ ok: true, ent: { payload } }));
+                        res.end(JSON.stringify({
+                            ok: true,
+                            ent: {
+                                plan: ent.plan, tier: ent.tier, clientTypes: ent.clientTypes,
+                                features: ent.features, devicesByType: ent.devicesByType, quotas: ent.quotas,
+                            },
+                        }));
                     } catch (e) {
                         res.writeHead(500, { 'Content-Type': 'application/json' });
                         res.end(JSON.stringify({ ok: false, reason: e.message || '激活失败' }));
@@ -6562,6 +6879,7 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                         let result;
                         let customSourceError = null;
                         let attempts = [];
+                        let lastReason = null;
                         if ((0, userApi_1.isSourceSupported)(source, verifiedUsername)) {
                             try {
                                 console.log(`[MusicUrl] Using custom source for: ${source} (ReqId: ${reqId || 'None'}, User: ${verifiedUsername})`);
@@ -6573,6 +6891,7 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                                 console.error(`[MusicUrl] Custom source failed:`, userApiError.message);
                                 customSourceError = userApiError.message;
                                 attempts = userApiError.attempts || [];
+                                lastReason = userApiError.reason || null;
                                 // 不抛出错误，继续尝试内置源
                             }
                         }
@@ -6580,11 +6899,37 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                             // isSourceSupported = false: 无任何自定义源支持此平台，立即通知前端
                             void pushProgress({ name: '系统', status: 'fail', message: `未找到支持 ${source} 平台的自定义源，请在设置中添加或启用相关源` });
                         }
-                        // 自定义源失败则直接报错（内置 SDK 无独立解析能力，回退无意义）
+                        // 主平台自定义源失败：按歌名+歌手+时长跨平台匹配其他音源兜底取链
                         if (!result) {
-                            const errMsg = customSourceError || `未找到支持 ${source} 平台的自定义源，请在设置中添加或启用相关源`;
-                            const err = new Error(errMsg);
+                            try {
+                                const matches = await findServerSourceMatches(songInfo, verifiedUsername);
+                                for (const match of matches) {
+                                    if (!match?.source)
+                                        continue;
+                                    try {
+                                        const fb = await (0, userApi_1.callUserApiGetMusicUrl)(match.source, match, quality || '128k', verifiedUsername, undefined, true);
+                                        if (fb && fb.url) {
+                                            result = fb;
+                                            result.attempts = [...attempts, ...(fb.attempts || [])];
+                                            result.switchedSource = match.source;
+                                            console.log(`[MusicUrl] 跨源兜底命中: ${source} -> ${match.source} (${match.name} - ${match.singer})`);
+                                            break;
+                                        }
+                                    }
+                                    catch (fbErr) {
+                                        attempts.push({ name: `${match.source}:${fbErr.sourceName || ''}`, status: 'fail', message: fbErr.message });
+                                    }
+                                }
+                            }
+                            catch (matchErr) {
+                                console.warn('[MusicUrl] 跨源匹配失败:', matchErr.message);
+                            }
+                        }
+                        if (!result) {
+                            const err = new Error(customSourceError || `未找到支持 ${source} 平台的可用音源`);
                             err.attempts = attempts;
+                            err.source = source;
+                            err.reason = lastReason || 'upstream_unavailable';
                             throw err;
                         }
                         // 合并解析尝试记录到响应（前端可用于诊断）
@@ -6655,10 +7000,18 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                         res.end(JSON.stringify(result));
                     }
                     catch (err) {
-                        console.error('[MusicUrl] Error:', err.message);
-                        // [Fix] Return 500 but with specific error JSON to let frontend show detailed toast
-                        res.writeHead(500, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ error: err.message, code: 500, attempts: err.attempts }));
+                        const reason = err.reason || 'internal';
+                        const statusMap = { no_source: 503, upstream_unavailable: 502, internal: 500 };
+                        const status = statusMap[reason] || 500;
+                        const tried = (err.attempts || []).length;
+                        const message = reason === 'no_source'
+                            ? `未找到支持 ${err.source || ''} 的可用音源，请在音源管理中添加或启用`
+                            : reason === 'upstream_unavailable'
+                                ? `音源暂不可用，已尝试 ${tried} 个音源`
+                                : err.message;
+                        console.error('[MusicUrl] Error:', reason, err.message);
+                        res.writeHead(status, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify({ reason, message, error: err.message, code: status, source: err.source, attempts: err.attempts }));
                     }
                 });
                 return;
@@ -6976,195 +7329,11 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                 }
                 return;
             }
-            // ---- 注册授权码管理(管理员鉴权) ----
-            if (pathname === '/api/admin/invite-codes' && req.method === 'GET') {
-                const auth = req.headers['x-frontend-auth'];
-                if (auth !== global.lx.config['frontend.password']) { res.writeHead(403, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ success: false, message: '权限不足' })); return; }
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: true, data: loadInviteCodes() }));
-                return;
-            }
-            if (pathname === '/api/admin/invite-codes' && req.method === 'POST') {
-                const auth = req.headers['x-frontend-auth'];
-                if (auth !== global.lx.config['frontend.password']) { res.writeHead(403, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ success: false, message: '权限不足' })); return; }
-                void readBody(req).then(body => {
-                    try {
-                        const cfg = JSON.parse(body || '{}');
-                        const count = Math.min(Math.max(parseInt(cfg.count, 10) || 1, 1), 50);
-                        const maxUses = Math.max(parseInt(cfg.maxUses, 10) || 1, 1);
-                        const note = String(cfg.note || '').slice(0, 60);
-                        // [1124 商业化] 可选权益:付费码绑定 plan/时长/权益/端型;缺省=普通 free 注册码
-                        const codePlan = licenseEntitlement.TIER_IDS.includes(cfg.plan) ? cfg.plan : null;
-                        const codeExpireAt = Number(cfg.planExpireAt) > 0 ? Number(cfg.planExpireAt) : null;
-                        const codeEntitlements = Array.isArray(cfg.entitlements) ? cfg.entitlements.filter(f => typeof f === 'string' && licenseEntitlement.FEATURE_CODES.includes(f)).slice(0, 50) : [];
-                        const codeClientTypes = Array.isArray(cfg.clientTypes) ? cfg.clientTypes.filter(x => licenseEntitlement.CLIENT_TYPES.includes(x)) : [];
-                        const codeOrderRef = String(cfg.orderRef || '').slice(0, 60);
-                        const list = loadInviteCodes();
-                        const created = [];
-                        for (let i = 0; i < count; i++) {
-                            const code = { code: genInviteCode(), createdAt: Date.now(), createdBy: 'admin', note, maxUses, uses: [], revoked: false };
-                            if (codePlan) code.plan = codePlan;
-                            if (codeExpireAt) code.planExpireAt = codeExpireAt;
-                            if (codeEntitlements.length) code.entitlements = codeEntitlements;
-                            if (codeClientTypes.length) code.clientTypes = codeClientTypes;
-                            if (codeOrderRef) code.orderRef = codeOrderRef;
-                            list.push(code); created.push(code);
-                        }
-                        inviteCodesCache = list; saveInviteCodes();
-                        res.writeHead(200, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ success: true, data: created }));
-                    } catch (e) { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ success: false, message: e.message })); }
-                });
-                return;
-            }
-            if (pathname === '/api/admin/invite-codes/revoke' && req.method === 'POST') {
-                const auth = req.headers['x-frontend-auth'];
-                if (auth !== global.lx.config['frontend.password']) { res.writeHead(403, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ success: false, message: '权限不足' })); return; }
-                void readBody(req).then(body => {
-                    try {
-                        const { code } = JSON.parse(body || '{}');
-                        const list = loadInviteCodes();
-                        const item = list.find(c => c.code === code);
-                        if (!item) { res.writeHead(404, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ success: false, message: '授权码不存在' })); return; }
-                        item.revoked = true; inviteCodesCache = list; saveInviteCodes();
-                        res.writeHead(200, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ success: true }));
-                    } catch (e) { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ success: false, message: e.message })); }
-                });
-                return;
-            }
-            // [1124 本地离线校验层] 设备绑定表/吊销名单只读视图(管理员;不在线验签/不独立服务)
-            if (pathname === '/api/admin/license/bindings' && req.method === 'GET') {
-                const auth = req.headers['x-frontend-auth'];
-                if (auth !== global.lx.config['frontend.password']) { res.writeHead(403, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ success: false, message: '权限不足' })); return; }
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: true, data: loadBindings() }));
-                return;
-            }
-            if (pathname === '/api/admin/license/revoked' && req.method === 'GET') {
-                const auth = req.headers['x-frontend-auth'];
-                if (auth !== global.lx.config['frontend.password']) { res.writeHead(403, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ success: false, message: '权限不足' })); return; }
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: true, data: loadRevoked() }));
-                return;
-            }
-            // [1124 本地离线校验层] 吊销名单:新增(管理员;本地 JSON 离线落盘,不联网)
-            if (pathname === '/api/admin/license/revoked' && req.method === 'POST') {
-                const auth = req.headers['x-frontend-auth'];
-                if (auth !== global.lx.config['frontend.password']) { res.writeHead(403, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ success: false, message: '权限不足' })); return; }
-                void readBody(req).then(body => {
-                    try {
-                        const { key, kind, reason } = JSON.parse(body || '{}');
-                        const rec = licenseGuard.normalizeRevoked({ key, kind, reason });
-                        if (!rec) { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ success: false, message: '缺少有效吊销标识' })); return; }
-                        const list = loadRevoked();
-                        const exists = list.some(r => r.kind === rec.kind && r.key === rec.key);
-                        if (!exists) { list.push(rec); revokedCache = list; saveRevoked(); }
-                        res.writeHead(200, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ success: true, data: list }));
-                    } catch (e) { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ success: false, message: e.message })); }
-                });
-                return;
-            }
-            // [1124 本地离线校验层] 吊销名单:移除(管理员)
-            if (pathname === '/api/admin/license/revoked' && req.method === 'DELETE') {
-                const auth = req.headers['x-frontend-auth'];
-                if (auth !== global.lx.config['frontend.password']) { res.writeHead(403, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ success: false, message: '权限不足' })); return; }
-                void readBody(req).then(body => {
-                    try {
-                        const { key, kind } = JSON.parse(body || '{}');
-                        const k = String(key || '').trim();
-                        if (!k) { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ success: false, message: '缺少标识' })); return; }
-                        const list = loadRevoked().filter(r => !(r.key === k && (!kind || r.kind === kind)));
-                        revokedCache = list; saveRevoked();
-                        res.writeHead(200, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ success: true, data: list }));
-                    } catch (e) { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ success: false, message: e.message })); }
-                });
-                return;
-            }
-            // [1124 本地离线校验层] 绑定记录:移除(管理员;绑定自动写入待设备指纹打通)
-            if (pathname === '/api/admin/license/bindings' && req.method === 'DELETE') {
-                const auth = req.headers['x-frontend-auth'];
-                if (auth !== global.lx.config['frontend.password']) { res.writeHead(403, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ success: false, message: '权限不足' })); return; }
-                void readBody(req).then(body => {
-                    try {
-                        const { licenseKey, deviceId } = JSON.parse(body || '{}');
-                        const lk = String(licenseKey || '').trim();
-                        const di = String(deviceId || '').trim();
-                        if (!lk) { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ success: false, message: '缺少授权码标识' })); return; }
-                        const list = loadBindings().filter(b => !(b.licenseKey === lk && (!di || b.deviceId === di)));
-                        bindingsCache = list; saveBindings();
-                        res.writeHead(200, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ success: true, data: list }));
-                    } catch (e) { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ success: false, message: e.message })); }
-                });
-                return;
-            }
-            // [1124 交易闭环骨架] 爱发电 Webhook:被动接收订单通知,按 out_trade_no 幂等留痕,不自动发货
-            if (pathname === '/api/afdian/webhook' && req.method === 'POST') {
-                void readBody(req).then(body => {
-                    let payload = null;
-                    try { payload = JSON.parse(body || '{}'); } catch (e) { payload = null; }
-                    const order = payload && payload.data && payload.data.type === 'order' ? payload.data.order : null;
-                    if (!order || !order.out_trade_no) {
-                        res.writeHead(200, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ ec: 500, em: 'bad payload' }));
-                        return;
-                    }
-                    const list = loadAfdianOrders();
-                    const tradeNo = String(order.out_trade_no);
-                    const existing = list.find(o => o.outTradeNo === tradeNo);
-                    const rec = {
-                        outTradeNo: tradeNo,
-                        userId: String(order.user_id || ''),
-                        planId: String(order.plan_id || ''),
-                        month: Number(order.month) || 0,
-                        totalAmount: String(order.total_amount || ''),
-                        showAmount: String(order.show_amount || ''),
-                        status: Number(order.status),
-                        redeemId: String(order.redeem_id || ''),
-                        productType: Number(order.product_type) || 0,
-                        discount: String(order.discount || ''),
-                        remark: String(order.remark || '').slice(0, 200),
-                        raw: order,
-                        receivedAt: existing ? existing.receivedAt : Date.now(),
-                        processed: existing ? !!existing.processed : false,
-                    };
-                    if (existing) { Object.assign(existing, rec); } else { list.push(rec); }
-                    afdianOrdersCache = list; saveAfdianOrders();
-                    res.writeHead(200, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({ ec: 200, em: '' }));
-                }).catch(() => {
-                    res.writeHead(200, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({ ec: 500, em: 'internal error' }));
-                });
-                return;
-            }
-            // [1124 交易闭环骨架] 管理员只读:爱发电订单留痕列表
-            if (pathname === '/api/admin/afdian/orders' && req.method === 'GET') {
-                const auth = req.headers['x-frontend-auth'];
-                if (auth !== global.lx.config['frontend.password']) { res.writeHead(403, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ success: false, message: '权限不足' })); return; }
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: true, data: loadAfdianOrders() }));
-                return;
-            }
             if (pathname === '/api/custom-source/validate' && req.method === 'POST') {
                 return customSourceHandlers.handleValidate(req, res);
             }
-            // 所有自定义源修改接口通用鉴权 (如果是公开访问限制模式，则必须登录)
-            if (pathname.startsWith('/api/custom-source/') && req.method === 'POST' && pathname !== '/api/custom-source/validate') {
-                if (global.lx.config['user.enablePublicRestriction']) {
-                    const auth = req.headers['x-frontend-auth'];
-                    const isAdmin = auth === global.lx.config['frontend.password'];
-                    const user = (0, exports.verifyUserAuth)(req);
-                    if (!isAdmin && !user) {
-                        res.writeHead(403, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ success: false, error: '当前系统已开启访问限制，管理操作请登录后重试。' }));
-                        return;
-                    }
-                }
-            }
+            // 公开源(_open)增删改/排序/平台配置的管理员校验,已在各 customSourceHandlers 内部按归属判定;
+            // 私有源(_local/账号目录)本人操作免登录放行。此层不再做登录一刀切拦截,避免误伤本机自定义源管理。
             // [lx171 老板 0923 03:30] 匿名脚本获取:web 端按 URL 添加音源时浏览器跨域被拦(Failed to fetch),
             // 由服务器代拉。仅放行 http(s) + 响应体走脚本元数据校验;失败原样带回状态码。
             // 风险面=SSRF:限 5MB、只 GET、不跟随凭据;匿名可用(自定义音源不依赖服务器账号,拉脚本只是下载文本)。
@@ -7361,17 +7530,7 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
             }
             if (pathname === '/api/custom-source/list' && req.method === 'GET') {
                 const username = urlObj.searchParams.get('username') || 'default';
-                // 鉴权逻辑：如果开启了页面公开访问限制
-                if (global.lx.config['user.enablePublicRestriction']) {
-                    const auth = req.headers['x-frontend-auth'];
-                    const isAdmin = auth === global.lx.config['frontend.password'];
-                    const user = (0, exports.verifyUserAuth)(req);
-                    if (!isAdmin && !user) {
-                        res.writeHead(403, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ success: false, error: '当前系统已开启公开访问限制，请登录后重试。' }));
-                        return;
-                    }
-                }
+                // 列表只读,匿名可读公开源 + 本机 _local 本地源,不做登录拦截
                 return customSourceHandlers.handleList(req, res, username);
             }
             if (pathname === '/api/custom-source/toggle' && req.method === 'POST') {
@@ -8639,6 +8798,19 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
         log4js_1.startupLog.info(`Listening on ${ip} ${bind}`);
         resolve(null);
         void (0, sync_1.registerLocalSyncEvent)(wss);
+        // [256] 环境变量注入实例激活码:本地无有效实例记录时离线验签落库;
+        // 不覆盖后台已激活/已解绑记录,失败仅告警不阻断启动。
+        try {
+            const envKey = process.env.NM_LICENSE_KEY || process.env.LICENSE_KEY || '';
+            const existingInst = loadInstance();
+            if (envKey && !(existingInst && existingInst.licenseKey)) {
+                const ar = activateInstanceByKey(envKey, 'env-auto');
+                if (ar.ok) log4js_1.startupLog.info(`[license] 环境变量实例激活成功: ${ar.ent && ar.ent.plan}`);
+                else console.warn(`[license] 环境变量实例激活失败: ${ar.reason}`);
+            }
+        } catch (envActivationErr) {
+            console.warn('[license] 环境变量实例激活异常:', envActivationErr && envActivationErr.message);
+        }
     });
     host = `http://${ip.includes(':') ? `[${ip}]` : ip}:${port}`;
     httpServer.listen(port, ip);

@@ -72,8 +72,13 @@ exports.default = {
         // searchRequest = httpFetch(`http://ioscdn.kugou.com/api/v3/search/song?keyword=${encodeURIComponent(str)}&page=${page}&pagesize=${this.limit}&showtype=10&plat=2&version=7910&tag=1&correct=1&privilege=1&sver=5`)
         return searchRequest.promise.then(({ body }) => {
             // console.log(body)
-            if (body.code != this.successCode || body.req.code != this.successCode)
+            const topCode = body && typeof body === 'object' ? body.code : undefined;
+            const reqCode = body && typeof body === 'object' && body.req ? body.req.code : undefined;
+            if (topCode != this.successCode || reqCode != this.successCode) {
+                const snippet = typeof body === 'string' ? body.slice(0, 200) : JSON.stringify(body).slice(0, 200);
+                console.error(`[tx musicSearch] 上游未成功 code=${topCode} req.code=${reqCode} query="${str}" 片段=${snippet}`);
                 return this.musicSearch(str, page, limit, ++retryNum);
+            }
             return body.req.data;
         });
     },

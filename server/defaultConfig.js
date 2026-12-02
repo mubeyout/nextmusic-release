@@ -83,6 +83,19 @@ const config = {
             registerRate: { enabled: false, windowSec: 60, maxAttempts: 5 },
         },
         tiers: {},
+        // [1125] 爱发电渠道:plan_id / 商品页 / SKU→档位映射(公开信息,非敏感)。
+        // 凭证(userId / apiToken)仅存本地 data/afdian-credential.json,不入仓 / 前端 / 文档明文。
+        // 注:SKU↔档位顺序按店铺给出顺序低→高先接,待核对店铺 SKU 名称后复核。
+        afdian: {
+            planId: '528f3c58bb2111f1aab25254001e7c00',
+            itemUrl: 'https://afdian.com/item/528f3c58bb2111f1aab25254001e7c00',
+            skuMap: {
+                '5297094cbb2111f19daf5254001e7c00': 'free',
+                '529e3ceebb2111f184435254001e7c00': 'tier2',
+                '00786666bb4311f19f185254001e7c00': 'tier3',
+                '007fae08bb4311f1af445254001e7c00': 'tier4',
+            },
+        },
     },
 };
 exports.default = config;

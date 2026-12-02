@@ -485,6 +485,15 @@ function resolveSourceStream(srcId) {
     if (s.type === 'local') return { kind: 'local', owner: s.owner, source: s };
     return { kind: s.type, source: s };
 }
+/** 远程源按文件名查索引已存封面直链(供封面路由代理透传;无直链返回空串) */
+function findRemoteCoverUrl(srcId, filename) {
+    const s = readConfig().sources.find(x => x.id === srcId);
+    if (!s || !s.enabled || s.type === 'local' || !filename) return '';
+    const map = connectors.loadIndexMap(s.id);
+    const it = map.get(filename) || [...map.values()].find(v => v.filename === filename);
+    if (!it) return '';
+    return it.img || it.coverHttp || it.cover || '';
+}
 /** 远程源代理流播:WebDAV 直链 / OpenList raw_url(现取,签名直链不过期缓存);Range 透传(206 分段) */
 async function proxyRemoteStream(req, res, source, filename) {
     let upstreamUrl;
@@ -912,7 +921,7 @@ module.exports = {
     listSources, getSource, addSource, updateSource, deleteSource, testSource, sourceOut,
     syncSource, startScan, scanStatus, schedulerTick, initScheduler,
     activeSources, multiItems, adminListSongs, adminRemoveSong,
-    resolveSourceStream, proxyRemoteStream,
+    resolveSourceStream, proxyRemoteStream, findRemoteCoverUrl,
     isAuthorized, grant, listAccounts,
     getUserPrefs, setUserPrefs,
     readLegacyLibs, listLegacy, pendingRequests, approveRequest, rejectRequest, migrateLegacy,

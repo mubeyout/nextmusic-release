@@ -256,7 +256,7 @@ class App {
 
         switch (viewName) {
             case 'dashboard': this.loadDashboard(); break;
-            case 'users': this.loadUsers(); this.loadInviteCodes(); break;
+            case 'users': this.loadUsers(); break;
             case 'user-detail': break;
             case 'data': this.loadUserData(); break;
             case 'config': if (!this.configLoaded) this.loadConfig(); break;
@@ -494,61 +494,6 @@ class App {
         }).join('')}</div></div>`;
     }
 
-    /* ================= 注册授权码 ================= */
-    async loadInviteCodes() {
-        const box = document.getElementById('invite-codes-list');
-        if (!box) return;
-        try {
-            const r = await this.request('/api/admin/invite-codes');
-            const codes = (r && r.data) || [];
-            if (!codes.length) {
-                box.innerHTML = '<div class="empty-state" style="padding:12px 0">暂无授权码，生成后可用于开放注册（管理员密码仍可直接注册）。</div>';
-                return;
-            }
-            box.innerHTML = codes.map(c => {
-                const uses = c.uses || [];
-                const used = uses.length;
-                const status = c.revoked
-                    ? '<span class="badge err">已作废</span>'
-                    : used >= (c.maxUses || 1)
-                        ? '<span class="badge gray">已用完</span>'
-                        : '<span class="badge blue">未使用</span>';
-                const who = used ? ' · 使用人 ' + this.escapeHtml((uses[uses.length - 1] || {}).username || '') : '';
-                return `<div class="invite-row">
-                    <span class="invite-code">${this.escapeHtml(c.code)}</span>
-                    <span class="invite-note">${this.escapeHtml(c.note || '')}</span>
-                    <span class="invite-status">${status}</span>
-                    <span class="invite-meta">${this.formatDate(c.createdAt)}${who}</span>
-                    <span class="invite-acts"><button class="mini danger" onclick="app.revokeInvite('${this.escapeJs(c.code)}')">作废</button></span>
-                </div>`;
-            }).join('');
-        } catch (err) {
-            box.innerHTML = '<div class="empty-state">授权码加载失败</div>';
-        }
-    }
-
-    async createInviteCodes() {
-        const count = Math.min(Math.max(parseInt(document.getElementById('invite-count').value, 10) || 1, 1), 50);
-        const note = (document.getElementById('invite-note').value || '').trim();
-        try {
-            await this.request('/api/admin/invite-codes', { method: 'POST', body: JSON.stringify({ count, note }) });
-            showSuccess('授权码已生成');
-            this.loadInviteCodes();
-        } catch (e) {
-            showError('生成授权码失败');
-        }
-    }
-
-    async revokeInvite(code) {
-        if (!confirm('确认作废授权码 ' + code + '？')) return;
-        try {
-            await this.request('/api/admin/invite-codes/revoke', { method: 'POST', body: JSON.stringify({ code }) });
-            showSuccess('授权码已作废');
-            this.loadInviteCodes();
-        } catch (e) {
-            showError('作废失败');
-        }
-    }
 
     async loadUsers() {
         try {

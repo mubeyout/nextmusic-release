@@ -76,25 +76,38 @@ exports.default = {
         const { id, cookie } = await this.getListId(rawId);
         if (cookie)
             this.cookie = cookie;
-        const requestObj_listDetail = (0, request_1.httpFetch)('https://music.163.com/api/linux/forward', {
-            method: 'post',
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.90 Safari/537.36',
-                Cookie: this.cookie,
-            },
-            form: (0, crypto_1.linuxapi)({
-                method: 'POST',
-                url: 'https://music.163.com/api/v3/playlist/detail',
-                params: {
-                    id,
-                    n: this.limit_song,
-                    s: 8,
-                },
+        const headers = {
+            'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.90 Safari/537.36',
+            Cookie: this.cookie,
+        };
+        const params = { id, n: this.limit_song, s: 8 };
+        const qs = new URLSearchParams(params).toString();
+        // 主路径:明文 GET v3/playlist/detail(linux forward 易被风控/502);兜底:linux forward + linuxapi 加密
+        const channels = [
+            () => (0, request_1.httpFetch)('https://music.163.com/api/v3/playlist/detail?' + qs, { method: 'get', headers: headers }),
+            () => (0, request_1.httpFetch)('https://music.163.com/api/linux/forward', {
+                method: 'post',
+                headers: headers,
+                form: (0, crypto_1.linuxapi)({
+                    method: 'POST',
+                    url: 'https://music.163.com/api/v3/playlist/detail',
+                    params: params,
+                }),
             }),
-        });
-        const { statusCode, body } = await requestObj_listDetail.promise;
-        if (statusCode !== 200 || body.code !== this.successCode)
+        ];
+        let statusCode = 0, body = null, lastErr = null;
+        for (let ch = 0; ch < channels.length; ch++) {
+            try {
+                const resp = await channels[ch]().promise;
+                statusCode = resp.statusCode; body = resp.body;
+                if (statusCode === 200 && body && body.code === this.successCode) break;
+            }
+            catch (err) { lastErr = err; }
+        }
+        if (statusCode !== 200 || !body || body.code !== this.successCode) {
+            if (lastErr && lastErr.message === 'try max num') throw lastErr;
             return this.getListDetail(id, page, ++tryNum);
+        }
         let limit = 1000;
         let rangeStart = (page - 1) * limit;
         // console.log(body)

@@ -3,15 +3,38 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.deleteSubDirectory = exports.renameSubDirectory = exports.categorizeFiles = exports.createSubDirectory = exports.getSubDirectories = exports.switchBaseLocation = exports.switchFolder = exports.checkAndCleanupCache = exports.clearLyricCache = exports.clearAllCache = exports.getCacheStats = exports.serveCacheFile = exports.setIndexEmbedLyric = exports.getLyricFetcher = exports.getIndexItemByFilename = exports.stopUserTasks = exports.replaceDownloadedMusicItem = exports.getDownloadedMusicItems = exports.downloadAndCache = exports.saveLyricCache = exports.checkLyricCache = exports.checkCache = exports.getCacheLocation = exports.setCacheLocation = exports.removeCacheFile = exports.getCacheCover = exports.linkLocalFile = exports.batchUpdateMetadata = exports.batchRenameCacheFiles = exports.getCacheList = exports.syncCacheIndex = exports.detectDownloadSource = exports.normalizeSongId = exports.embedLyricsIntoFile = exports.getAudioMetadataUnsupportedStatus = exports.indexManager = exports.getCoverCacheDir = exports.getCacheDir = exports.setLyricFetcher = exports.activeTasks = exports.cacheProgress = exports.CACHE_ROOTS = exports.setNamingPattern = exports.normalizeNamingPattern = exports.CACHE_NAMING_PATTERNS = void 0;
+exports.clearAllCache = exports.getCacheStats = exports.serveCacheFile = exports.setIndexEmbedLyric = exports.getLyricFetcher = exports.getIndexItemByFilename = exports.stopUserTasks = exports.replaceDownloadedMusicItem = exports.getDownloadedMusicItems = exports.downloadAndCache = exports.alignOrphanLyric = exports.saveLyricCache = exports.checkLyricCache = exports.readCachedEmbeddedLyrics = exports.checkCache = exports.getCacheLocation = exports.setCacheLocation = exports.removeCacheFile = exports.cleanEmptyParentDirs = exports.getCacheCover = exports.linkLocalFile = exports.batchUpdateMetadata = exports.batchRenameCacheFiles = exports.getCacheList = exports.syncCacheIndex = exports.getFileName = exports.detectDownloadSource = exports.parseDurationSeconds = exports.extractSongMetadata = exports.extractNativeIds = exports.normalizeSongId = exports.embedLyricsIntoFile = exports.getAudioMetadataUnsupportedStatus = exports.indexManager = exports.getCoverCacheDir = exports.getCacheDir = exports.setLyricFetcher = exports.activeTasks = exports.getProgressKey = exports.cacheProgress = exports.setUserCacheLocation = exports.invalidateUserCacheLocations = exports.getUserCacheLocation = exports.CACHE_ROOTS = exports.setUserNamingPattern = exports.getUserNamingPattern = exports.getNamingPattern = exports.setNamingPattern = exports.normalizeNamingPattern = exports.CACHE_NAMING_PATTERNS = void 0;
+exports.deleteSubDirectory = exports.renameSubDirectory = exports.categorizeFiles = exports.createSubDirectory = exports.getSubDirectories = exports.switchBaseLocation = exports.switchFolder = exports.cleanupAllCaches = exports.checkAndCleanupCache = exports.cleanupStaleTempFiles = exports.clearLyricCache = exports.deleteOrphanLyrics = exports.listOrphanLyrics = void 0;
+exports.registerOpenListCacheFile = registerOpenListCacheFile;
+exports.unregisterOpenListCacheFile = unregisterOpenListCacheFile;
+const node_async_hooks_1 = require("node:async_hooks");
+const cacheCleanup_1 = require("./cacheCleanup");
+const ratingIdentityLock_1 = require("../rating/ratingIdentityLock");
+const backupPolicy_1 = require("../../utils/backupPolicy.js");
+const security_1 = require("../auth/security");
+const serveFile_1 = require("../http/serveFile");
+const cacheBrowseLocation_1 = require("./cacheBrowseLocation");
+const remasterStaging_1 = require("../task/remasterStaging");
 const fs_1 = __importDefault(require("fs"));
 const path_1 = __importDefault(require("path"));
 const http_1 = __importDefault(require("http"));
 const https_1 = __importDefault(require("https"));
 const crypto_1 = __importDefault(require("crypto"));
 const { MusicTagger, MetaPicture } = require('music-tag-native');
-const lrcTool_1 = require("../utils/lrcTool");
-const common_1 = require("../utils/common");
+/**
+ * OpenList 同步/下载回填缓存索引的对外封装。
+ * 供 openlistBackup 在「下载/双向同步」把远端文件落到本地后登记为缓存条目，
+ * 以及在「删除本地文件」时注销缓存条目，使应用能正确识别本地文件是否存在。
+ */
+function registerOpenListCacheFile(username, item, folder) {
+    exports.indexManager.update(username, item, folder);
+}
+function unregisterOpenListCacheFile(username, songId, folder, quality) {
+    exports.indexManager.remove(username, songId, folder, quality);
+}
+const lrcTool_1 = require("../../utils/lrcTool");
+const common_1 = require("../../utils/common");
+const user_1 = require("../../user");
 // --- Cache Naming Patterns ---
 exports.CACHE_NAMING_PATTERNS = {
     STANDARD: 'standard', // {Name}_-_{Singer}_-_{Source}_-_{ID}_-_{Quality}
@@ -21,6 +44,7 @@ exports.CACHE_NAMING_PATTERNS = {
     NAME_SINGER: 'name_singer' // {Name} - {Singer}
 };
 let currentNamingPattern = exports.CACHE_NAMING_PATTERNS.SIMPLE;
+const userNamingPatternMap = new Map();
 const normalizeNamingPattern = (pattern) => {
     if (Object.values(exports.CACHE_NAMING_PATTERNS).includes(pattern)) {
         return pattern;
@@ -30,29 +54,166 @@ const normalizeNamingPattern = (pattern) => {
 exports.normalizeNamingPattern = normalizeNamingPattern;
 const setNamingPattern = (pattern) => {
     currentNamingPattern = (0, exports.normalizeNamingPattern)(pattern);
+    // 仅更新全局回退值，清空缓存映射以使未自定义用户继承新全局值，绝不覆盖用户已保存的个性化设置
+    userNamingPatternMap.clear();
     return currentNamingPattern;
 };
 exports.setNamingPattern = setNamingPattern;
+const getNamingPattern = () => currentNamingPattern;
+exports.getNamingPattern = getNamingPattern;
+const getUserNamingPattern = (username) => {
+    if ((0, remasterStaging_1.isRemasterStage)(username))
+        return remasterStaging_1.remasterStaging.get(username).namingPattern;
+    const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    if (userNamingPatternMap.has(normalizedUsername)) {
+        return userNamingPatternMap.get(normalizedUsername);
+    }
+    try {
+        const userSpace = (0, user_1.getUserSpace)(normalizedUsername);
+        const settingsPath = path_1.default.join(userSpace.dataManage.userDir, 'settings.json');
+        if (fs_1.default.existsSync(settingsPath)) {
+            const settings = JSON.parse(fs_1.default.readFileSync(settingsPath, 'utf8'));
+            if (settings && settings.serverCacheNamingPattern) {
+                const pat = (0, exports.normalizeNamingPattern)(settings.serverCacheNamingPattern);
+                userNamingPatternMap.set(normalizedUsername, pat);
+                return pat;
+            }
+        }
+    }
+    catch (e) { }
+    const fallback = (0, exports.normalizeNamingPattern)(global.lx?.config?.['cache.namingPattern'] || currentNamingPattern);
+    userNamingPatternMap.set(normalizedUsername, fallback);
+    return fallback;
+};
+exports.getUserNamingPattern = getUserNamingPattern;
+// 通用：读取账号 settings.json 中的布尔开关；未显式设置时回退 fallback。按 账号+键 内存缓存，避免播放热路径反复读盘。
+const userBoolSettingMap = new Map();
+const getUserBoolSetting = (username, key, fallback) => {
+    const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    const cacheKey = normalizedUsername + '::' + key;
+    if (userBoolSettingMap.has(cacheKey)) {
+        return userBoolSettingMap.get(cacheKey);
+    }
+    let value = fallback;
+    try {
+        const userSpace = (0, user_1.getUserSpace)(normalizedUsername);
+        const settingsPath = path_1.default.join(userSpace.dataManage.userDir, 'settings.json');
+        if (fs_1.default.existsSync(settingsPath)) {
+            const settings = JSON.parse(fs_1.default.readFileSync(settingsPath, 'utf8'));
+            if (settings && typeof settings[key] === 'boolean') value = settings[key];
+        }
+    }
+    catch (e) { }
+    userBoolSettingMap.set(cacheKey, value);
+    return value;
+};
+exports.getUserBoolSetting = getUserBoolSetting;
+const invalidateUserBoolSettings = (username) => {
+    const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    const prefix = normalizedUsername + '::';
+    for (const k of userBoolSettingMap.keys()) {
+        if (k.indexOf(prefix) === 0) userBoolSettingMap.delete(k);
+    }
+    for (const k of userStrSettingMap.keys()) {
+        if (k.indexOf(prefix) === 0) userStrSettingMap.delete(k);
+    }
+};
+exports.invalidateUserBoolSettings = invalidateUserBoolSettings;
+const setUserNamingPattern = (username, pattern) => {
+    const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    const normalizedPattern = (0, exports.normalizeNamingPattern)(pattern);
+    userNamingPatternMap.set(normalizedUsername, normalizedPattern);
+    if (normalizedUsername === '_open') {
+        currentNamingPattern = normalizedPattern;
+    }
+    return normalizedPattern;
+};
+exports.setUserNamingPattern = setUserNamingPattern;
 // Define the two possible cache roots
 exports.CACHE_ROOTS = {
     DATA: 'data', // inside global.lx.dataPath (synced)
     ROOT: 'root' // relative to process.cwd() (not synced)
 };
 let currentCacheLocation = exports.CACHE_ROOTS.ROOT;
+const userCacheLocationMap = new Map();
 const CACHE_LIST_SYNC_TTL = 30 * 1000;
 const cacheListSyncState = new Map();
+const getUserCacheLocation = (username) => {
+    if ((0, remasterStaging_1.isRemasterStage)(username))
+        return exports.CACHE_ROOTS.ROOT;
+    const browseLocation = (0, cacheBrowseLocation_1.getCacheBrowseLocation)();
+    if (browseLocation)
+        return browseLocation;
+    const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    if (userCacheLocationMap.has(normalizedUsername)) {
+        return userCacheLocationMap.get(normalizedUsername);
+    }
+    try {
+        const userSpace = (0, user_1.getUserSpace)(normalizedUsername);
+        const settingsPath = path_1.default.join(userSpace.dataManage.userDir, 'settings.json');
+        if (fs_1.default.existsSync(settingsPath)) {
+            const settings = JSON.parse(fs_1.default.readFileSync(settingsPath, 'utf8'));
+            if (settings && (settings.serverCacheLocation === exports.CACHE_ROOTS.DATA || settings.serverCacheLocation === exports.CACHE_ROOTS.ROOT)) {
+                userCacheLocationMap.set(normalizedUsername, settings.serverCacheLocation);
+                return settings.serverCacheLocation;
+            }
+        }
+    }
+    catch (e) { }
+    const fallback = global.lx?.config?.serverCacheLocation || currentCacheLocation;
+    userCacheLocationMap.set(normalizedUsername, fallback);
+    return fallback;
+};
+exports.getUserCacheLocation = getUserCacheLocation;
+const invalidateUserCacheLocations = () => {
+    userCacheLocationMap.clear();
+    userNamingPatternMap.clear();
+    currentCacheLocation = global.lx?.config?.serverCacheLocation || exports.CACHE_ROOTS.ROOT;
+    currentNamingPattern = (0, exports.normalizeNamingPattern)(global.lx?.config?.['cache.namingPattern'] || exports.CACHE_NAMING_PATTERNS.SIMPLE);
+};
+exports.invalidateUserCacheLocations = invalidateUserCacheLocations;
+const setUserCacheLocation = (username, location) => {
+    const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    if (location === exports.CACHE_ROOTS.DATA || location === exports.CACHE_ROOTS.ROOT) {
+        userCacheLocationMap.set(normalizedUsername, location);
+        if (normalizedUsername === '_open') {
+            currentCacheLocation = location;
+        }
+        return location;
+    }
+    return (0, exports.getUserCacheLocation)(normalizedUsername);
+};
+exports.setUserCacheLocation = setUserCacheLocation;
 // Helper to get actual directory path
 // [Unified Enhancement] Cache Progress Tracker
 exports.cacheProgress = new Map();
+const getProgressKey = (songKey, username) => JSON.stringify([username && username !== 'default' ? username : '_open', songKey]);
+exports.getProgressKey = getProgressKey;
+const cacheUsageGuard = new cacheCleanup_1.CacheUsageGuard();
+const cacheWriteScope = new node_async_hooks_1.AsyncLocalStorage();
+const protectCachePath = (file) => {
+    const scope = cacheWriteScope.getStore();
+    const resolved = path_1.default.resolve(file);
+    if (scope && !scope.has(resolved))
+        scope.set(resolved, cacheUsageGuard.acquire(file));
+};
+const downloadJobs = new Map();
+const expireProgress = (key) => {
+    const value = exports.cacheProgress.get(key);
+    setTimeout(() => { if (exports.cacheProgress.get(key) === value)
+        exports.cacheProgress.delete(key); }, 30000).unref();
+};
 // [New] Active Cache Tasks Tracker: username -> [ { songKey, controller } ]
 exports.activeTasks = new Map();
 let _lyricFetcher = null;
 const setLyricFetcher = (fn) => { _lyricFetcher = fn; };
 exports.setLyricFetcher = setLyricFetcher;
 const getCacheDir = (username, isOnlyDownload, location) => {
+    if ((0, remasterStaging_1.isRemasterStage)(username))
+        return remasterStaging_1.remasterStaging.directory(username, isOnlyDownload ? 'music' : 'cache');
     const userDirName = (username && username !== '_open' && username !== 'default') ? username : '_open';
     const folderName = isOnlyDownload ? 'music' : 'cache';
-    const loc = location || currentCacheLocation;
+    const loc = location || (0, exports.getUserCacheLocation)(userDirName);
     let baseDir = '';
     if (loc === exports.CACHE_ROOTS.DATA) {
         baseDir = path_1.default.join(global.lx.dataPath, folderName);
@@ -68,7 +229,9 @@ const getCacheDir = (username, isOnlyDownload, location) => {
 };
 exports.getCacheDir = getCacheDir;
 const getCoverCacheDir = (username) => {
-    const baseDir = path_1.default.join(process.cwd(), 'cover_cache');
+    if ((0, remasterStaging_1.isRemasterStage)(username))
+        return remasterStaging_1.remasterStaging.directory(username, 'covers');
+    const baseDir = path_1.default.join(global.lx.dataPath, 'runtime', 'cover_cache');
     const userDirName = (username && username !== '_open' && username !== 'default') ? username : '_open';
     const fullPath = path_1.default.join(baseDir, userDirName);
     if (!fs_1.default.existsSync(fullPath)) {
@@ -85,11 +248,21 @@ class CacheIndexManager {
         return path_1.default.join(userDir, fileName);
     }
     getKey(username, folder, location) {
-        return `${location || currentCacheLocation}:${username}:${folder}`;
+        const loc = (0, remasterStaging_1.isRemasterStage)(username) ? exports.CACHE_ROOTS.ROOT : location || (0, exports.getUserCacheLocation)(username);
+        return `${loc}:${username}:${folder}`;
     }
     load(username, folder, location) {
-        const key = this.getKey(username, folder, location);
-        const file = this.getIndexFile(username, folder, location);
+        const loc = location || (0, exports.getUserCacheLocation)(username);
+        const key = this.getKey(username, folder, loc);
+        const cached = this.indexes.get(key);
+        if (cached)
+            return cached;
+        if ((0, remasterStaging_1.isRemasterStage)(username)) {
+            const index = new Map(Object.entries(remasterStaging_1.remasterStaging.readIndex(username, folder)));
+            this.indexes.set(key, index);
+            return index;
+        }
+        const file = this.getIndexFile(username, folder, loc);
         if (fs_1.default.existsSync(file)) {
             try {
                 const data = JSON.parse(fs_1.default.readFileSync(file, 'utf-8'));
@@ -105,18 +278,24 @@ class CacheIndexManager {
         return this.indexes.get(key);
     }
     save(username, folder, location) {
-        const loc = location || currentCacheLocation;
+        if (global.lx?.restoreMaintenance)
+            return;
+        const loc = location || (0, exports.getUserCacheLocation)(username);
         const key = this.getKey(username, folder, loc);
         const index = this.indexes.get(key);
         if (!index)
             return;
+        if ((0, remasterStaging_1.isRemasterStage)(username)) {
+            remasterStaging_1.remasterStaging.writeIndex(username, folder, Object.fromEntries(index));
+            return;
+        }
         const file = this.getIndexFile(username, folder, loc);
         try {
             const data = Object.fromEntries(index);
             fs_1.default.writeFileSync(file, JSON.stringify(data, null, 2));
         }
         catch (e) {
-            console.error(`[CacheIndex] Failed to save index for ${key}:`, e);
+            console.error(`[缓存索引] 保存索引文件失败 (${key}):`, e);
         }
     }
     get(username, songId, folder, quality, exact = false, location) {
@@ -189,15 +368,6 @@ const getCoverCachePaths = (filename, username, stats) => {
         mimePath: path_1.default.join(coverCacheDir, `${hash}.mime`),
     };
 };
-const getLegacyCoverCachePaths = (filename, username, stats) => {
-    const hash = getCoverCacheHash(filename, stats);
-    const userDirName = (username && username !== '_open' && username !== 'default') ? username : '_open';
-    const coverCacheDir = path_1.default.join(global.lx.dataPath, 'cover_cache', userDirName);
-    return {
-        binPath: path_1.default.join(coverCacheDir, `${hash}.bin`),
-        mimePath: path_1.default.join(coverCacheDir, `${hash}.mime`),
-    };
-};
 const detectImageMime = (data) => {
     const buffer = Buffer.from(data);
     if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff)
@@ -213,25 +383,16 @@ const detectImageMime = (data) => {
     return null;
 };
 const readCoverCache = (filename, username, stats) => {
-    const candidates = [getCoverCachePaths(filename, username, stats), getLegacyCoverCachePaths(filename, username, stats)];
-    for (const candidate of candidates) {
-        try {
-            if (!fs_1.default.existsSync(candidate.binPath) || !fs_1.default.existsSync(candidate.mimePath))
-                continue;
-            const data = fs_1.default.readFileSync(candidate.binPath);
-            const detectedMime = detectImageMime(data);
-            if (!detectedMime)
-                continue;
-            const storedMime = fs_1.default.readFileSync(candidate.mimePath, 'utf8').trim();
-            const persistent = getCoverCachePaths(filename, username, stats);
-            if (candidate.binPath !== persistent.binPath) {
-                fs_1.default.copyFileSync(candidate.binPath, persistent.binPath);
-                fs_1.default.writeFileSync(persistent.mimePath, detectedMime || storedMime || 'image/jpeg');
-            }
-            return { data, mime: detectedMime || storedMime || 'image/jpeg' };
-        }
-        catch (e) { }
+    try {
+        const { binPath, mimePath } = getCoverCachePaths(filename, username, stats);
+        if (!fs_1.default.existsSync(binPath) || !fs_1.default.existsSync(mimePath))
+            return null;
+        const data = fs_1.default.readFileSync(binPath);
+        const mime = detectImageMime(data);
+        if (mime)
+            return { data, mime };
     }
+    catch (e) { }
     return null;
 };
 const hasCachedCover = (filename, username, stats) => {
@@ -426,6 +587,25 @@ exports.normalizeSongId = normalizeSongId;
 /**
  * Extract rich metadata from Lx songInfo object
  */
+// 各平台解析音源时要用的原生标识字段；normalizeSongId 会把它们统一成 "source_原生ID"，
+// 反向拆不出来，所以缓存/下载条目落索引时必须原样留一份
+const NATIVE_ID_KEYS = ['hash', 'hashMid', 'mid', 'strMediaMid', 'songId', 'songmid', 'sid',
+    'copyrightId', 'mediaMid', 'albumMid', 'albumId', 'singerId', 'otherSource'];
+const extractNativeIds = (songInfo) => {
+    if (!songInfo)
+        return undefined;
+    const meta = songInfo.meta || {};
+    const out = {};
+    for (const key of NATIVE_ID_KEYS) {
+        const value = songInfo[key] !== undefined && songInfo[key] !== null && songInfo[key] !== ''
+            ? songInfo[key]
+            : (meta[key] !== undefined && meta[key] !== null && meta[key] !== '' ? meta[key] : null);
+        if (value !== null)
+            out[key] = String(value);
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+};
+exports.extractNativeIds = extractNativeIds;
 const extractSongMetadata = (songInfo) => {
     const meta = songInfo.meta || {};
     const id = (0, exports.normalizeSongId)(songInfo);
@@ -441,6 +621,7 @@ const extractSongMetadata = (songInfo) => {
         source: songInfo.source || 'unknown'
     };
 };
+exports.extractSongMetadata = extractSongMetadata;
 /**
  * Detect quality tag from bitrate and file metadata
  */
@@ -477,6 +658,27 @@ const resolveInspectedQuality = (requestedQuality, detectedQuality, container, t
     return detectedQuality;
 };
 const needsQualityCorrection = (quality, container) => (!!quality && losslessQualitySet.has(quality) && (container === 'mp3' || container === 'ogg'));
+const parseDurationSeconds = (value) => {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+        return value > 10000 ? Math.round(value / 1000) : Math.round(value);
+    }
+    const text = String(value || '').trim();
+    if (!text)
+        return 0;
+    if (/^\d+(?:\.\d+)?$/.test(text)) {
+        const parsed = Number(text);
+        return parsed > 10000 ? Math.round(parsed / 1000) : Math.round(parsed);
+    }
+    const parts = text.split(':').map(Number);
+    if (parts.some(p => !Number.isFinite(p)))
+        return 0;
+    if (parts.length === 2)
+        return Math.round(parts[0] * 60 + parts[1]);
+    if (parts.length === 3)
+        return Math.round(parts[0] * 3600 + parts[1] * 60 + parts[2]);
+    return 0;
+};
+exports.parseDurationSeconds = parseDurationSeconds;
 const inspectAudioFile = (filePath, requestedQuality) => {
     const audioContainer = detectAudioContainer(filePath);
     const ext = audioContainer === 'unknown' || audioContainer === 'encrypted'
@@ -488,6 +690,7 @@ const inspectAudioFile = (filePath, requestedQuality) => {
         tagger.loadPath(filePath);
         const bitrate = Number(tagger.bitRate) || undefined;
         const detectedQuality = detectQualityFromBitrate(bitrate, ext, tagger);
+        const duration = Number(tagger.duration) || undefined;
         return {
             audioContainer,
             extension: ext,
@@ -495,6 +698,7 @@ const inspectAudioFile = (filePath, requestedQuality) => {
             bitrate,
             sampleRate: Number(tagger.sampleRate) || undefined,
             bitDepth: Number(tagger.bitDepth) || undefined,
+            duration,
         };
     }
     catch (e) {
@@ -506,6 +710,7 @@ const inspectAudioFile = (filePath, requestedQuality) => {
             bitrate: undefined,
             sampleRate: undefined,
             bitDepth: undefined,
+            duration: undefined,
         };
     }
     finally {
@@ -537,7 +742,7 @@ const detectDownloadSource = (rawUrl, fallbackSource) => {
 };
 exports.detectDownloadSource = detectDownloadSource;
 // Generate consistent filename based on pattern with collision handling
-const getFileName = (songInfo, quality, isOnlyDownload, username) => {
+const getFileName = (songInfo, quality, isOnlyDownload, username, namingPattern) => {
     const sanitizeFilename = (str) => String(str || '').replace(/[\\/:*?"<>|]/g, '_');
     const id = (0, exports.normalizeSongId)(songInfo);
     const source = songInfo.source || 'unknown';
@@ -548,17 +753,18 @@ const getFileName = (songInfo, quality, isOnlyDownload, username) => {
         (typeof songInfo.album === 'string' ? songInfo.album : songInfo.album?.name) ||
         'Unknown Album';
     const albumStr = sanitizeFilename(albumValue);
+    const pattern = namingPattern ? (0, exports.normalizeNamingPattern)(namingPattern) : (0, exports.getUserNamingPattern)(username);
     let baseName = '';
-    if (currentNamingPattern === exports.CACHE_NAMING_PATTERNS.SIMPLE) {
+    if (pattern === exports.CACHE_NAMING_PATTERNS.SIMPLE) {
         baseName = `${nameStr} - ${singerStr} - ${sanitizeFilename(q)} - ${albumStr}`;
     }
-    else if (currentNamingPattern === exports.CACHE_NAMING_PATTERNS.SINGER_NAME_QUALITY_ALBUM) {
+    else if (pattern === exports.CACHE_NAMING_PATTERNS.SINGER_NAME_QUALITY_ALBUM) {
         baseName = `${singerStr} - ${nameStr} - ${sanitizeFilename(q)} - ${albumStr}`;
     }
-    else if (currentNamingPattern === exports.CACHE_NAMING_PATTERNS.SINGER_NAME) {
+    else if (pattern === exports.CACHE_NAMING_PATTERNS.SINGER_NAME) {
         baseName = `${singerStr} - ${nameStr}`;
     }
-    else if (currentNamingPattern === exports.CACHE_NAMING_PATTERNS.NAME_SINGER) {
+    else if (pattern === exports.CACHE_NAMING_PATTERNS.NAME_SINGER) {
         baseName = `${nameStr} - ${singerStr}`;
     }
     else {
@@ -567,7 +773,7 @@ const getFileName = (songInfo, quality, isOnlyDownload, username) => {
     }
     // --- Collision Handling ---
     // Only apply suffix logic if we have a username and it's not the standard pattern (which is already unique)
-    if (username && currentNamingPattern !== exports.CACHE_NAMING_PATTERNS.STANDARD) {
+    if (username && pattern !== exports.CACHE_NAMING_PATTERNS.STANDARD) {
         const folder = isOnlyDownload ? 'music' : 'cache';
         const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
         const existingItems = exports.indexManager.getAll(normalizedUsername, folder);
@@ -583,7 +789,7 @@ const getFileName = (songInfo, quality, isOnlyDownload, username) => {
                 return false;
             const itemNormalizedName = sanitizeFilename(item.name || 'Unknown').toLowerCase();
             const itemNormalizedSinger = sanitizeFilename(item.singer || 'Unknown').toLowerCase();
-            if (currentNamingPattern === exports.CACHE_NAMING_PATTERNS.SINGER_NAME || currentNamingPattern === exports.CACHE_NAMING_PATTERNS.NAME_SINGER) {
+            if (pattern === exports.CACHE_NAMING_PATTERNS.SINGER_NAME || pattern === exports.CACHE_NAMING_PATTERNS.NAME_SINGER) {
                 // 对于仅包含“歌手-歌名”的模式，只要歌手和歌名一样，必定产生同名文件冲突
                 return itemNormalizedName === normalizedName && itemNormalizedSinger === normalizedSinger;
             }
@@ -606,6 +812,7 @@ const getFileName = (songInfo, quality, isOnlyDownload, username) => {
         baseName = baseName.substring(0, 200);
     return baseName;
 };
+exports.getFileName = getFileName;
 // Helper to sanitize for URL/Path
 const sanitize = (str) => String(str || '').replace(/[\\/:*?"<>|]/g, '_');
 // --- Public APIs ---
@@ -614,6 +821,7 @@ const sanitize = (str) => String(str || '').replace(/[\\/:*?"<>|]/g, '_');
  */
 const syncCacheIndex = async (username, roots = ['cache', 'music']) => {
     const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    void (0, exports.cleanupStaleTempFiles)(normalizedUsername);
     const extensions = ['.mp3', '.flac', '.m4a', '.ogg', '.wav'];
     for (const folder of roots) {
         const index = exports.indexManager.load(normalizedUsername, folder);
@@ -648,7 +856,7 @@ const syncCacheIndex = async (username, roots = ['cache', 'music']) => {
                 }
             }
             catch (e) {
-                console.error(`[fileCache] error walking path: ${dirPath}`, e);
+                console.error(`[文件缓存] 遍历目录失败 (${dirPath}):`, e);
             }
             return acc;
         };
@@ -660,7 +868,15 @@ const syncCacheIndex = async (username, roots = ['cache', 'music']) => {
             if (!extensions.includes(ext))
                 continue;
             const filePath = path_1.default.join(dir, file);
-            const stats = await fs_1.default.promises.stat(filePath);
+            let stats;
+            try {
+                stats = await fs_1.default.promises.stat(filePath);
+            }
+            catch (error) {
+                if (['ENOENT', 'ENOTDIR'].includes(error.code))
+                    continue;
+                throw error;
+            }
             // Try to find if this file is already known in index by its filename
             let existingEntry = filenameToItemMap.get(file);
             let existing = existingEntry?.item;
@@ -677,7 +893,7 @@ const syncCacheIndex = async (username, roots = ['cache', 'music']) => {
             const fileNameOnly = path_1.default.basename(file);
             const nameWithoutExt = path_1.default.basename(fileNameOnly, ext);
             if (!existing) {
-                // Not found by filename, try to parse from standard format
+                // 先尝试从标准防碰撞命名格式解析 (Name_-_Singer_-_Source_-_ID_-_Quality)
                 const segments = nameWithoutExt.split('_-_');
                 if (segments.length >= 5) {
                     songName = segments[0];
@@ -687,27 +903,15 @@ const syncCacheIndex = async (username, roots = ['cache', 'music']) => {
                     quality = segments[4];
                 }
                 else {
-                    // Try simple pattern: Name - Singer - Quality - Album
-                    const segmentsShort = nameWithoutExt.split(' - ');
-                    if (segmentsShort.length >= 2) {
-                        songName = segmentsShort[0];
-                        singer = segmentsShort[1];
-                        quality = segmentsShort[2] || 'unknown';
-                        album = segmentsShort.slice(3).join(' - ');
-                        songId = nameWithoutExt; // Fallback ID for unknown files
-                    }
-                    else {
-                        // Fallback for completely unknown filenames (e.g. download_4.mp3)
-                        songId = nameWithoutExt;
-                        source = 'unknown';
-                        quality = 'unknown';
-                    }
+                    // 非标准格式（如未关联本地文件 / 简单命名），默认先标记为 local
+                    source = 'local';
+                    songId = nameWithoutExt;
                 }
             }
             if (!songId)
                 continue;
             // Normalize ID
-            const normalizedId = songId.includes('_') ? songId : `${source || 'unknown'}_${songId}`;
+            const normalizedId = songId.includes('_') ? songId : `${source || 'local'}_${songId}`;
             // Always check for companion lyric file
             const lrcFile = file.substring(0, file.length - ext.length) + '.lrc';
             const hasLyricOnDisk = await fs_1.default.promises.access(path_1.default.join(dir, lrcFile)).then(() => true).catch(() => false);
@@ -756,6 +960,15 @@ const syncCacheIndex = async (username, roots = ['cache', 'music']) => {
                         try {
                             tagger = new MusicTagger();
                             tagger.loadPath(filePath);
+                            // 若为 local 未关联文件，元数据优先校准歌名歌手
+                            if (existing.source === 'local' || !existing.source) {
+                                if (tagger.title)
+                                    existing.name = tagger.title;
+                                if (tagger.artist)
+                                    existing.singer = tagger.artist;
+                                if (tagger.album)
+                                    existing.album = tagger.album;
+                            }
                             const dur = tagger.duration;
                             if (dur && !existing.interval)
                                 existing.interval = (0, common_1.formatPlayTime)(dur / 1000);
@@ -807,11 +1020,12 @@ const syncCacheIndex = async (username, roots = ['cache', 'music']) => {
                     try {
                         const tagger = new MusicTagger();
                         tagger.loadPath(filePath);
-                        if (tagger.title && !songName)
+                        // ① 优先从 ID3 读取元数据
+                        if (tagger.title)
                             songName = tagger.title;
-                        if (tagger.artist && !singer)
+                        if (tagger.artist)
                             singer = tagger.artist;
-                        if (tagger.album && !album)
+                        if (tagger.album)
                             album = tagger.album;
                         if (hasValidEmbeddedCover(tagger.pictures))
                             hasCover = true;
@@ -829,6 +1043,18 @@ const syncCacheIndex = async (username, roots = ['cache', 'music']) => {
                     }
                     catch (e) {
                         metadataError = getMetadataUnsupportedMessage(audioContainer);
+                    }
+                    // ② 若 ID3 元数据缺失，尝试从文件名解析兜底
+                    if (!songName || !singer) {
+                        const segmentsShort = nameWithoutExt.split(' - ');
+                        if (segmentsShort.length >= 2) {
+                            if (!songName)
+                                songName = segmentsShort[0];
+                            if (!singer)
+                                singer = segmentsShort[1];
+                            if (!album && segmentsShort.length > 3)
+                                album = segmentsShort.slice(3).join(' - ');
+                        }
                     }
                     const hasExternalCover = !hasCover && hasCachedCover(file, normalizedUsername, stats);
                     if (hasExternalCover)
@@ -848,7 +1074,7 @@ const syncCacheIndex = async (username, roots = ['cache', 'music']) => {
                         albumId: '',
                         img: '',
                         interval: interval,
-                        source: source || 'unknown',
+                        source: source || 'local',
                         quality: finalQuality,
                         filename: file,
                         folder: folder,
@@ -875,6 +1101,9 @@ const syncCacheIndex = async (username, roots = ['cache', 'music']) => {
                 }
                 updated = true;
             }
+            // Cleanup may have removed this file while metadata/lyrics were being inspected.
+            if (!fs_1.default.existsSync(filePath))
+                continue;
             const compositeKey = `${normalizedId}_${finalQuality || 'unknown'}`;
             foundKeysOnDisk.add(compositeKey);
             if (oldKey && oldKey !== compositeKey) {
@@ -899,7 +1128,8 @@ const syncCacheIndex = async (username, roots = ['cache', 'music']) => {
             exports.indexManager.save(normalizedUsername, folder);
         }
     }
-    const syncKey = `${currentCacheLocation}:${normalizedUsername}`;
+    const userLoc = (0, exports.getUserCacheLocation)(normalizedUsername);
+    const syncKey = `${userLoc}:${normalizedUsername}`;
     const syncState = cacheListSyncState.get(syncKey) || { lastSync: 0 };
     syncState.lastSync = Date.now();
     cacheListSyncState.set(syncKey, syncState);
@@ -916,7 +1146,8 @@ const getCacheList = async (username) => {
     const musicDir = (0, exports.getCacheDir)(normalizedUsername, true);
     const hasCacheIndex = fs_1.default.existsSync(path_1.default.join(cacheDir, 'cache_index.json'));
     const hasMusicIndex = fs_1.default.existsSync(path_1.default.join(musicDir, 'music_index.json'));
-    const syncKey = `${currentCacheLocation}:${normalizedUsername}`;
+    const userLoc = (0, exports.getUserCacheLocation)(normalizedUsername);
+    const syncKey = `${userLoc}:${normalizedUsername}`;
     const syncState = cacheListSyncState.get(syncKey) || { lastSync: 0 };
     const mustSync = !hasCacheIndex || !hasMusicIndex;
     const shouldSync = mustSync || Date.now() - syncState.lastSync > CACHE_LIST_SYNC_TTL;
@@ -953,7 +1184,7 @@ const getCacheList = async (username) => {
 };
 exports.getCacheList = getCacheList;
 /**
- * Batch rename existing files to the current naming pattern
+ * Batch rename existing files to the user's configured naming pattern
  */
 const batchRenameCacheFiles = async (username) => {
     const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
@@ -978,8 +1209,9 @@ const batchRenameCacheFiles = async (username) => {
                 img: item.img,
                 interval: item.interval
             };
-            const newBaseName = getFileName(songInfo, item.quality, folder === 'music', normalizedUsername);
-            const newFilename = `${newBaseName}.${item.ext}`;
+            const newBaseName = (0, exports.getFileName)(songInfo, item.quality, folder === 'music', normalizedUsername);
+            const subPath = item.subPath || '';
+            const newFilename = subPath ? path_1.default.join(subPath, `${newBaseName}.${item.ext}`).replace(/\\/g, '/') : `${newBaseName}.${item.ext}`;
             if (newFilename === item.filename) {
                 skipCount++;
                 continue;
@@ -990,12 +1222,15 @@ const batchRenameCacheFiles = async (username) => {
             try {
                 if (fs_1.default.existsSync(oldPath)) {
                     if (!fs_1.default.existsSync(newPath)) {
+                        const targetDir = path_1.default.dirname(newPath);
+                        if (!fs_1.default.existsSync(targetDir))
+                            fs_1.default.mkdirSync(targetDir, { recursive: true });
                         const oldStats = fs_1.default.statSync(oldPath);
                         const externalCover = readCoverCache(item.filename, normalizedUsername, oldStats);
                         fs_1.default.renameSync(oldPath, newPath);
                         if (item.lyricFilename) {
                             const oldLrcPath = path_1.default.join(dir, item.lyricFilename);
-                            const newLrcFilename = `${newBaseName}.lrc`;
+                            const newLrcFilename = subPath ? path_1.default.join(subPath, `${newBaseName}.lrc`).replace(/\\/g, '/') : `${newBaseName}.lrc`;
                             const newLrcPath = path_1.default.join(dir, newLrcFilename);
                             if (fs_1.default.existsSync(oldLrcPath)) {
                                 fs_1.default.renameSync(oldLrcPath, newLrcPath);
@@ -1020,7 +1255,7 @@ const batchRenameCacheFiles = async (username) => {
                 }
             }
             catch (e) {
-                console.error(`[FileCache] Failed to rename ${item.filename} in ${folder}:`, e);
+                console.error(`[文件缓存] 批量重命名文件失败 (${folder}/${item.filename}):`, e);
                 failCount++;
             }
         }
@@ -1107,7 +1342,7 @@ const batchUpdateMetadata = async (filenames, username) => {
             if (!hasCover && imageBuffer?.length) {
                 hasCover = writeCoverCache(item.filename, normalizedUsername, imageBuffer, imageMime, stats);
                 if (taggerError) {
-                    console.warn(`[FileCache] Audio tags are unavailable for ${filename}; using external cover cache`);
+                    console.warn(`[文件缓存] 无法向音频写入标签信息 (${filename})，已转存为外置封面缓存`);
                 }
             }
             if (taggerError && !hasCover)
@@ -1126,7 +1361,7 @@ const batchUpdateMetadata = async (filenames, username) => {
             successCount++;
         }
         catch (e) {
-            console.error(`[FileCache] Failed to update metadata for ${filename}:`, e);
+            console.error(`[文件缓存] 更新元数据标签失败 (${filename}):`, e);
             failCount++;
         }
     }
@@ -1136,14 +1371,16 @@ exports.batchUpdateMetadata = batchUpdateMetadata;
 /**
  * Link an unindexed local file to a specific online song identity
  */
-const linkLocalFile = async (oldFilename, songInfo, username) => {
+const linkLocalFile = (oldFilename, songInfo, username, targetFolder) => (0, ratingIdentityLock_1.withRatingIdentityLock)(username || '_open', () => linkLocalFileUnlocked(oldFilename, songInfo, username, targetFolder));
+exports.linkLocalFile = linkLocalFile;
+const linkLocalFileUnlocked = async (oldFilename, songInfo, username, targetFolder) => {
     const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
     // Find the item in all possible folders
     const allItems = [
         ...exports.indexManager.getAll(normalizedUsername, 'cache'),
         ...exports.indexManager.getAll(normalizedUsername, 'music')
     ];
-    const item = allItems.find(i => i.filename === oldFilename);
+    const item = allItems.find(i => i.filename === oldFilename && (!targetFolder || i.folder === targetFolder));
     if (!item)
         throw new Error('File not found in index');
     const folder = item.folder;
@@ -1152,12 +1389,12 @@ const linkLocalFile = async (oldFilename, songInfo, username) => {
     if (!fs_1.default.existsSync(oldPath))
         throw new Error('Physical file not found');
     // Prepare new metadata from songInfo
-    const metadata = extractSongMetadata(songInfo);
+    const metadata = (0, exports.extractSongMetadata)(songInfo);
     const newId = metadata.id;
     const quality = item.quality || 'unknown';
     const ext = item.ext ? `.${item.ext}` : path_1.default.extname(oldFilename);
     // Generate new filename based on pattern (preserving subPath)
-    const newBaseName = getFileName(songInfo, quality, folder === 'music', normalizedUsername);
+    const newBaseName = (0, exports.getFileName)(songInfo, quality, folder === 'music', normalizedUsername);
     const subPath = item.subPath || '';
     const newFilename = subPath ? path_1.default.join(subPath, newBaseName + ext).replace(/\\/g, '/') : newBaseName + ext;
     const newPath = path_1.default.join(dir, newFilename);
@@ -1196,7 +1433,10 @@ const linkLocalFile = async (oldFilename, songInfo, username) => {
     // Add back to index with new identity
     exports.indexManager.update(normalizedUsername, item, folder);
     // 3. Post-link processing: Update ID3 tags and cover
+    require('./subsonicLocal').updateLocalTrackLink(normalizedUsername, dir, oldFilename, newFilename, newId);
     await (0, exports.batchUpdateMetadata)([newFilename], normalizedUsername);
+    require('./subsonicLocal').invalidateLocalCatalog(normalizedUsername);
+    await require('./subsonicLocal').getLocalTracks(normalizedUsername);
     return {
         success: true,
         filename: newFilename,
@@ -1204,7 +1444,6 @@ const linkLocalFile = async (oldFilename, songInfo, username) => {
         metadata
     };
 };
-exports.linkLocalFile = linkLocalFile;
 const downloadCoverImage = async (imageUrl, redirects = 0) => {
     if (!hasUsableRemoteCover(imageUrl) || redirects > 3)
         return null;
@@ -1271,9 +1510,10 @@ const setIndexCoverState = (filename, username, coverType, stats, location) => {
  */
 const getCacheCover = async (filename, username) => {
     const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    const userLoc = (0, exports.getUserCacheLocation)(normalizedUsername);
     const locations = [
-        currentCacheLocation,
-        currentCacheLocation === exports.CACHE_ROOTS.DATA ? exports.CACHE_ROOTS.ROOT : exports.CACHE_ROOTS.DATA
+        userLoc,
+        userLoc === exports.CACHE_ROOTS.DATA ? exports.CACHE_ROOTS.ROOT : exports.CACHE_ROOTS.DATA
     ];
     const roots = ['cache', 'music'];
     for (const loc of locations) {
@@ -1291,7 +1531,7 @@ const getCacheCover = async (filename, username) => {
                     }
                 }
                 catch (e) {
-                    console.error(`[Cache] Error reading cover cache for: ${filename}`, e);
+                    console.error(`[文件缓存] 读取封面缓存失败 (${filename}):`, e);
                 }
                 let tagger;
                 try {
@@ -1308,7 +1548,7 @@ const getCacheCover = async (filename, username) => {
                     }
                 }
                 catch (e) {
-                    // console.error(`[Cache] Error reading tags for cover: ${filename}`, e)
+                    // console.error(`[文件缓存] 读取音频内嵌封面标签失败 (${filename}):`, e)
                 }
                 finally {
                     try {
@@ -1333,6 +1573,45 @@ const getCacheCover = async (filename, username) => {
     return null;
 };
 exports.getCacheCover = getCacheCover;
+/**
+ * 递归安全清理空文件夹（不会删除根目录 baseDir）
+ */
+const cleanEmptyParentDirs = (filePath, baseDir) => {
+    try {
+        const resolvedBase = path_1.default.resolve(baseDir);
+        let currentDir = path_1.default.resolve(path_1.default.dirname(filePath));
+        while (currentDir !== resolvedBase && currentDir.startsWith(resolvedBase + path_1.default.sep)) {
+            if (fs_1.default.existsSync(currentDir)) {
+                const entries = fs_1.default.readdirSync(currentDir);
+                if (entries.length === 0) {
+                    try {
+                        fs_1.default.rmdirSync(currentDir);
+                        if (global.lx?.config?.['debug.enabled']) {
+                            console.log(`[文件缓存] [Debug] 已清理空歌单目录: ${currentDir}`);
+                        }
+                    }
+                    catch (rmErr) {
+                        break;
+                    }
+                }
+                else {
+                    // 当前目录非空，无需继续向上清理
+                    break;
+                }
+            }
+            else {
+                break;
+            }
+            currentDir = path_1.default.dirname(currentDir);
+        }
+    }
+    catch (e) {
+        if (global.lx?.config?.['debug.enabled']) {
+            console.warn(`[文件缓存] [Debug] 清理空目录失败:`, e);
+        }
+    }
+};
+exports.cleanEmptyParentDirs = cleanEmptyParentDirs;
 /**
  * Remove a specific cache file
  */
@@ -1368,7 +1647,8 @@ const removeCacheFile = (filename, username, requestedFolder) => {
         if (e?.code !== 'ENOENT')
             throw e;
     }
-    console.log(`[FileCache] Deleted from ${folder}: ${filename}`);
+    const folderName = folder === 'music' ? '下载目录(music)' : '缓存目录(cache)';
+    console.log(`[文件缓存] 已从 ${folderName} 删除: ${filename}`);
     const ext = path_1.default.extname(filename);
     if (ext !== '.lrc') {
         const baseWithoutExt = filename.substring(0, filename.length - ext.length);
@@ -1383,6 +1663,8 @@ const removeCacheFile = (filename, username, requestedFolder) => {
             }
         }
     }
+    // 删除音频与歌词后，清理可能变空的父级歌单分类目录
+    (0, exports.cleanEmptyParentDirs)(filePath, dir);
     const items = exports.indexManager.getAll(normalizedUsername, folder);
     const item = items.find(i => i.filename === filename);
     if (item)
@@ -1414,7 +1696,7 @@ exports.removeCacheFile = removeCacheFile;
 const setCacheLocation = (location) => {
     if (location === exports.CACHE_ROOTS.DATA || location === exports.CACHE_ROOTS.ROOT) {
         currentCacheLocation = location;
-        console.log(`[FileCache] Base cache location set to: ${location}`);
+        console.log(`[文件缓存] 基础缓存根路径设置为: ${location}`);
     }
 };
 exports.setCacheLocation = setCacheLocation;
@@ -1428,9 +1710,15 @@ const checkCache = (songInfo, username, isLyricCheck = false) => {
         // 1. Search by exact ID and Quality (Primary Check)
         // exactQuality=true 时：精确匹配，不允许 fallback 到不同音质
         const useExact = !!songInfo.exactQuality;
-        const folderTypes = ['cache', 'music'];
-        for (const folder of folderTypes) {
-            const cached = exports.indexManager.get(normalizedUsername, id, folder, quality, useExact);
+        // 同一音质的下载文件优先于缓存副本；任意音质的兜底仍保持缓存目录优先，避免高音质被降级
+        const lookupOrder = [
+            { folder: 'music', anyQuality: false },
+            { folder: 'cache', anyQuality: false },
+            { folder: 'cache', anyQuality: true },
+            { folder: 'music', anyQuality: true }
+        ];
+        for (const { folder, anyQuality } of lookupOrder) {
+            const cached = exports.indexManager.get(normalizedUsername, id, folder, quality, !anyQuality || useExact);
             if (cached) {
                 // 二次校验：exactQuality 模式下确保音质匹配
                 if (useExact && quality && cached.quality !== quality)
@@ -1441,6 +1729,22 @@ const checkCache = (songInfo, username, isLyricCheck = false) => {
                     continue;
                 const filePath = path_1.default.join(dir, fileName);
                 if (fs_1.default.existsSync(filePath)) {
+                    // [防投毒] 如果已知期望时长 > 60s，且缓存记录的时长/文件大小明显属于试听片段，忽略并清理脏缓存
+                    const expectedSec = (0, exports.parseDurationSeconds)(songInfo.interval || songInfo.meta?.interval);
+                    if (expectedSec > 60 && !isLyricCheck) {
+                        const cachedDurSec = (0, exports.parseDurationSeconds)(cached.interval);
+                        const isCachedTeaser = (cachedDurSec > 0 && (cachedDurSec < 60 || cachedDurSec < expectedSec * 0.5)) ||
+                            (cached.size && cached.size < 750 * 1024 && expectedSec > 120 && cached.quality === '128k');
+                        if (isCachedTeaser) {
+                            console.warn(`[文件缓存] 命中损坏的试听片段缓存 (${cached.filename})，予以忽略并剔除`);
+                            exports.indexManager.remove(normalizedUsername, id, folder, cached.quality);
+                            try {
+                                fs_1.default.unlinkSync(filePath);
+                            }
+                            catch { }
+                            continue;
+                        }
+                    }
                     return {
                         exists: true,
                         path: filePath,
@@ -1490,6 +1794,21 @@ const checkCache = (songInfo, username, isLyricCheck = false) => {
                     const fileName = cachedAny.filename;
                     const filePath = path_1.default.join(dir, fileName);
                     if (fs_1.default.existsSync(filePath)) {
+                        const expectedSec = (0, exports.parseDurationSeconds)(songInfo.interval || songInfo.meta?.interval);
+                        if (expectedSec > 60) {
+                            const cachedDurSec = (0, exports.parseDurationSeconds)(cachedAny.interval);
+                            const isCachedTeaser = (cachedDurSec > 0 && (cachedDurSec < 60 || cachedDurSec < expectedSec * 0.5)) ||
+                                (cachedAny.size && cachedAny.size < 750 * 1024 && expectedSec > 120 && cachedAny.quality === '128k');
+                            if (isCachedTeaser) {
+                                console.warn(`[文件缓存] 命中损坏的试听片段缓存 (${cachedAny.filename})，予以忽略并剔除`);
+                                exports.indexManager.remove(normalizedUsername, id, folder, cachedAny.quality);
+                                try {
+                                    fs_1.default.unlinkSync(filePath);
+                                }
+                                catch { }
+                                continue;
+                            }
+                        }
                         return {
                             exists: true,
                             path: filePath,
@@ -1505,11 +1824,38 @@ const checkCache = (songInfo, username, isLyricCheck = false) => {
         }
     }
     catch (e) {
-        console.error('[FileCache] checkCache error:', e);
+        console.error('[文件缓存] 检查缓存状态异常:', e);
     }
     return { exists: false };
 };
 exports.checkCache = checkCache;
+const readCachedEmbeddedLyrics = (songInfo, username) => {
+    const owner = username && username !== 'default' ? username : '_open';
+    const id = (0, exports.normalizeSongId)(songInfo);
+    for (const folder of ['cache', 'music']) {
+        const item = exports.indexManager.get(owner, id, folder, songInfo.quality);
+        if (!item)
+            continue;
+        let tagger;
+        try {
+            const file = (0, security_1.resolveContainedPath)((0, exports.getCacheDir)(owner, folder === 'music'), item.filename);
+            tagger = new MusicTagger();
+            tagger.loadPath(file);
+            const lyric = tagger.lyrics;
+            if (lyric?.trim())
+                return { exists: true, content: (0, lrcTool_1.parseLyrics)(lyric) };
+        }
+        catch { /* Try the next exact-ID file. */ }
+        finally {
+            try {
+                tagger?.dispose();
+            }
+            catch { }
+        }
+    }
+    return { exists: false };
+};
+exports.readCachedEmbeddedLyrics = readCachedEmbeddedLyrics;
 const checkLyricCache = (songInfo, username) => {
     const id = (0, exports.normalizeSongId)(songInfo);
     const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
@@ -1532,7 +1878,7 @@ const checkLyricCache = (songInfo, username) => {
     }
     // [Fix] Index-based name+singer fallback for the simple naming pattern
     // When the lrc filename does not contain a song ID, match by name + singer from the index
-    if (songInfo.name && songInfo.singer) {
+    if (!songInfo.strictIdentity && songInfo.name && songInfo.singer) {
         const targetName = String(songInfo.name).toLowerCase();
         const targetSinger = String(songInfo.singer).toLowerCase();
         for (const folder of folderTypes) {
@@ -1583,6 +1929,8 @@ const checkLyricCache = (songInfo, username) => {
             const fileNameWithoutExt = file.substring(0, file.lastIndexOf('.'));
             const segments = fileNameWithoutExt.split('_-_');
             if (segments.length >= 2) {
+                if (songInfo.strictIdentity && segments[segments.length - 3] !== songInfo.source)
+                    continue;
                 const fileId = segments[segments.length - 2];
                 const fileCleanId = cleanId(fileId);
                 if (fileId === id || fileCleanId === id || fileId === targetCleanId || fileCleanId === targetCleanId) {
@@ -1632,24 +1980,24 @@ const saveLyricCache = (songInfo, lyricsObj, username, isOnlyDownload) => {
             baseName = path_1.default.basename(audioResult.path, path_1.default.extname(audioResult.path));
         }
         else {
-            // Audio not found, fallback to target dir
+            // 音质尚未确定且本地无同名音频：此时写出的文件名只能兜底成 unknown，
+            // 而索引配对按同名 basename 进行，这份文件永远无人引用（孤儿），故不落盘
+            if (!songInfo.quality) {
+                console.log(`[文件缓存] 音质未确定且音频未缓存，跳过歌词落盘: ${id}`);
+                return false;
+            }
             dir = ensureDir(username, isOnlyDownload);
-            if (songInfo.quality) {
-                baseName = getFileName(songInfo, songInfo.quality, isOnlyDownload, username);
-            }
-            else {
-                baseName = getFileName(songInfo, 'unknown', isOnlyDownload, username);
-            }
+            baseName = (0, exports.getFileName)(songInfo, songInfo.quality, isOnlyDownload, username);
         }
         const lyricFile = baseName + '.lrc';
         const finalPath = path_1.default.join(dir, lyricFile);
         const formattedLrc = (0, lrcTool_1.buildLyrics)(lyricsObj);
         if (!formattedLrc) {
-            console.log(`[FileCache] Empty lyrics for ${baseName}, skip saving.`);
+            console.log(`[文件缓存] 歌词内容为空 (${baseName})，跳过保存`);
             return false;
         }
         fs_1.default.writeFileSync(finalPath, formattedLrc, { encoding: 'utf-8' });
-        console.log(`[FileCache] Lyric cached saved to: ${finalPath}`);
+        console.log(`[文件缓存] 歌词已成功保存至: ${finalPath}`);
         // Update index — use normalizeSongId to ensure the ID has source prefix, matching index keys
         const foldersToUpdate = isOnlyDownload ? ['music', 'cache'] : ['cache', 'music'];
         for (const folder of foldersToUpdate) {
@@ -1666,11 +2014,101 @@ const saveLyricCache = (songInfo, lyricsObj, username, isOnlyDownload) => {
         return true;
     }
     catch (err) {
-        console.error(`[FileCache] Lyric cache save failed: ${err.message}`);
+        console.error(`[文件缓存] 保存歌词缓存失败: ${err.message}`);
         return false;
     }
 };
 exports.saveLyricCache = saveLyricCache;
+const QUALITY_TOKENS = ['flac24bit', 'atmos_plus', 'atmos', 'hires', 'master', 'ape', 'wav', 'flac', 'unknown', '192k', '320k', '128k'];
+// 只把文件名里的音质段换成目标音质；其余段（歌名/歌手/源/ID/专辑）必须原本就一致
+const qualitySegmentOf = (baseName) => {
+    const sep = baseName.includes('_-_') ? '_-_' : ' - ';
+    const found = baseName.split(sep).find(s => QUALITY_TOKENS.includes(s.trim().toLowerCase()));
+    return found ? found.trim().toLowerCase() : null;
+};
+const swapQualitySegment = (baseName, targetQuality) => {
+    const sep = baseName.includes('_-_') ? '_-_' : ' - ';
+    const segments = baseName.split(sep);
+    const index = segments.findIndex(s => QUALITY_TOKENS.includes(s.trim().toLowerCase()));
+    if (index === -1)
+        return null;
+    if (segments[index].trim().toLowerCase() === targetQuality.toLowerCase())
+        return null;
+    segments[index] = targetQuality;
+    return segments.join(sep);
+};
+const collectLyricFiles = (dirPath, baseDir, acc = []) => {
+    if (!fs_1.default.existsSync(dirPath))
+        return acc;
+    for (const entry of fs_1.default.readdirSync(dirPath, { withFileTypes: true })) {
+        const fullPath = path_1.default.join(dirPath, entry.name);
+        if (entry.isDirectory()) {
+            collectLyricFiles(fullPath, baseDir, acc);
+        }
+        else if (entry.name.toLowerCase().endsWith('.lrc')) {
+            acc.push(path_1.default.relative(baseDir, fullPath).replace(/\\/g, '/'));
+        }
+    }
+    return acc;
+};
+/**
+ * 音频落盘后，把"除音质段外与音频同名且未被任何索引引用"的孤儿 .lrc 改名对齐到音频，并登记进索引。
+ * 只在音频所在同一子目录内查找，避免把分类子目录里的歌词搬到根目录。
+ */
+const alignOrphanLyric = (username, songId, quality, folder) => {
+    if (!songId || !quality)
+        return false;
+    const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    const item = exports.indexManager.get(normalizedUsername, songId, folder, quality, true);
+    if (!item?.filename)
+        return false;
+    const dir = (0, exports.getCacheDir)(normalizedUsername, folder === 'music');
+    const audioPath = resolveCacheRelativePath(dir, item.filename);
+    if (!audioPath || !fs_1.default.existsSync(audioPath))
+        return false;
+    const targetLrcPath = path_1.default.join(path_1.default.dirname(audioPath), path_1.default.basename(audioPath, path_1.default.extname(audioPath)) + '.lrc');
+    if (fs_1.default.existsSync(targetLrcPath)) {
+        // 歌词先落盘、名字已对上的常见情况：这里只补登记，不做改名
+        const targetRel = path_1.default.relative(dir, targetLrcPath).replace(/\\/g, '/');
+        if (item.lyricFilename === targetRel && item.hasLyric)
+            return false;
+        item.lyricFilename = targetRel;
+        item.hasLyric = true;
+        exports.indexManager.save(normalizedUsername, folder);
+        console.log(`[文件缓存] 已登记与音频同名的歌词: ${targetRel}`);
+        return true;
+    }
+    const referenced = new Set(exports.indexManager.getAll(normalizedUsername, folder).map(i => i.lyricFilename).filter(Boolean));
+    const waitingQualities = new Set(exports.indexManager.getAll(normalizedUsername, folder)
+        .filter(i => i.id === item.id && i.quality && i.quality !== quality && !i.lyricFilename)
+        .map(i => String(i.quality).toLowerCase()));
+    for (const relative of collectLyricFiles(dir, dir)) {
+        if (referenced.has(relative))
+            continue;
+        const candidatePath = resolveCacheRelativePath(dir, relative);
+        if (!candidatePath || path_1.default.dirname(candidatePath) !== path_1.default.dirname(targetLrcPath))
+            continue;
+        const candidateQuality = qualitySegmentOf(path_1.default.basename(candidatePath, '.lrc'));
+        // 同一首歌的另一音质已在该目录里且还没歌词时，那份 .lrc 归它，不抢
+        if (candidateQuality && waitingQualities.has(candidateQuality))
+            continue;
+        if (swapQualitySegment(path_1.default.basename(candidatePath, '.lrc'), quality) !== path_1.default.basename(targetLrcPath, '.lrc'))
+            continue;
+        try {
+            fs_1.default.renameSync(candidatePath, targetLrcPath);
+        }
+        catch (e) {
+            continue;
+        }
+        item.lyricFilename = path_1.default.relative(dir, targetLrcPath).replace(/\\/g, '/');
+        item.hasLyric = true;
+        exports.indexManager.save(normalizedUsername, folder);
+        console.log(`[文件缓存] 未引用歌词已对齐至音频: ${relative} -> ${item.lyricFilename}`);
+        return true;
+    }
+    return false;
+};
+exports.alignOrphanLyric = alignOrphanLyric;
 const ensureCachedLyrics = async (songInfo, quality, username, isOnlyDownload, audioPath, folder, shouldCacheLyric, shouldEmbedLyric) => {
     if ((!shouldCacheLyric && !shouldEmbedLyric) || !_lyricFetcher || !fs_1.default.existsSync(audioPath))
         return;
@@ -1725,7 +2163,7 @@ const ensureCachedLyrics = async (songInfo, quality, username, isOnlyDownload, a
         return;
     }
     try {
-        const lyricText = await _lyricFetcher({ ...songInfo, quality: resolvedQuality });
+        const lyricText = await _lyricFetcher({ ...songInfo, quality: resolvedQuality }, username);
         if (!lyricText)
             return;
         if (shouldCacheLyric && !hasCachedLyric) {
@@ -1739,10 +2177,10 @@ const ensureCachedLyrics = async (songInfo, quality, username, isOnlyDownload, a
             metadataError = embedResult.metadataWritable ? undefined : embedResult.error;
             embedLyricError = embedResult.error;
             if (embedResult.success) {
-                console.log(`[FileCache] USLT lyric embedded for: ${songInfo.name || songInfo.title || path_1.default.basename(audioPath)}`);
+                console.log(`[文件缓存] 已成功嵌入 USLT 歌词标签: ${songInfo.name || songInfo.title || path_1.default.basename(audioPath)}`);
             }
             else {
-                console.warn(`[FileCache] Lyric tag unavailable for ${path_1.default.basename(audioPath)}: ${embedResult.error}`);
+                console.warn(`[文件缓存] 无法写入歌词标签 (${path_1.default.basename(audioPath)}): ${embedResult.error}`);
             }
         }
         const finalItem = exports.indexManager.get(normalizedUsername, id, folder, resolvedQuality, true) || item;
@@ -1762,26 +2200,101 @@ const ensureCachedLyrics = async (songInfo, quality, username, isOnlyDownload, a
         }
     }
     catch (err) {
-        console.warn(`[FileCache] Failed to ensure lyrics for ${path_1.default.basename(audioPath)}: ${err?.message || err}`);
+        console.warn(`[文件缓存] 补全歌词缓存失败 (${path_1.default.basename(audioPath)}): ${err?.message || err}`);
     }
 };
-const downloadAndCache = async (songInfo, url, quality, username, signal, isOnlyDownload, shouldCacheLyric = true, shouldEmbedLyric = true, provenance = {}) => {
-    const dir = ensureDir(username, isOnlyDownload);
-    const baseName = getFileName(songInfo, quality, isOnlyDownload, username);
-    const tempPath = path_1.default.join(dir, baseName + '.tmp');
-    const songKey = (0, exports.normalizeSongId)(songInfo) + '_' + (quality || 'unknown');
+const downloadAndCache = (...args) => {
+    const [song, url, quality, username, signal, onlyDownload, cacheLyric = true, embedLyric = true, provenance = {}] = args;
+    if (signal?.aborted)
+        return Promise.reject(new Error('Aborted'));
+    const dir = provenance.customTargetDir || ensureDir(username, onlyDownload);
+    const key = JSON.stringify([path_1.default.resolve(dir), (0, exports.normalizeSongId)(song), quality || 'unknown']);
+    const signature = JSON.stringify([url, username, !!onlyDownload, cacheLyric, embedLyric,
+        provenance.requestedSource, provenance.downloadSource, provenance.sourceName]);
+    const existing = downloadJobs.get(key);
+    if (existing) {
+        // A joiner's cancellation ends only its wait. The creator still owns the actual transfer.
+        const joined = signal ? new Promise((resolve, reject) => {
+            const onAbort = () => { cleanup(); reject(new Error('Aborted')); };
+            const cleanup = () => signal.removeEventListener('abort', onAbort);
+            signal.addEventListener('abort', onAbort, { once: true });
+            existing.promise.then(() => { cleanup(); resolve(); }, err => { cleanup(); reject(err); });
+            if (signal.aborted)
+                onAbort();
+        }) : existing.promise;
+        return joined.then(() => {
+            // Serialize differing requirements through the normal cache/lyric/provenance path.
+            if (existing.signature !== signature)
+                return (0, exports.downloadAndCache)(...args);
+        }, err => {
+            // The creator may cancel, but an unaborted caller must not become paused as well.
+            if (err?.message === 'Aborted' && !signal?.aborted)
+                return (0, exports.downloadAndCache)(...args);
+            throw err;
+        });
+    }
+    let releaseWrite;
+    try {
+        releaseWrite = (0, backupPolicy_1.beginCloudBackup)();
+    }
+    catch (error) {
+        return Promise.reject(error);
+    }
+    const protectedFiles = new Map();
+    const cleanupLocation = (0, exports.getUserCacheLocation)(username);
+    const job = cacheWriteScope.run(protectedFiles, () => downloadAndCacheImpl(...args)).finally(() => {
+        for (const release of protectedFiles.values())
+            release();
+        // Let promise consumers open the file before it becomes eligible for eviction.
+        if (!onlyDownload && !provenance.customTargetDir && !(0, remasterStaging_1.isRemasterStage)(username)) {
+            setTimeout(() => void cleanupUserCache(username && username !== 'default' ? username : '_open', cleanupLocation, false).catch(error => console.error('[cache] deferred cleanup failed:', error)), 31000).unref();
+        }
+        releaseWrite();
+        if (downloadJobs.get(key)?.promise === job)
+            downloadJobs.delete(key);
+    });
+    // 文件成功落盘后，发一个与 openlist 无关的通用事件，供各模块（如 openlist 备份）订阅
+    job.then(() => {
+        const lx = globalThis.lx;
+        if (lx?.fileCachedListeners?.length) {
+            const info = { username, quality: quality || 'unknown', dir };
+            for (const fn of lx.fileCachedListeners) {
+                try {
+                    fn(info);
+                }
+                catch (e) {
+                    console.error('[fileCache] fileCached listener error:', e);
+                }
+            }
+        }
+    }).catch(() => { });
+    downloadJobs.set(key, { promise: job, signature });
+    return job;
+};
+exports.downloadAndCache = downloadAndCache;
+const downloadAndCacheImpl = async (songInfo, url, quality, username, signal, isOnlyDownload, shouldCacheLyric = true, shouldEmbedLyric = true, provenance = {}) => {
+    // 账号设置门控：服务器歌词缓存开关关闭时不写歌词缓存（嵌入音频标签由 embedLyricToFile 独立控制，不受此影响）
+    if (!getUserBoolSetting(username, 'enableServerLyricCache', true)) shouldCacheLyric = false;
+    const dir = provenance.customTargetDir || ensureDir(username, isOnlyDownload);
+    const baseName = (0, exports.getFileName)(songInfo, quality, isOnlyDownload, username);
+    // An aborted transfer may still have delayed cleanup; retries need a different temp file.
+    const tempPath = path_1.default.join(dir, baseName + '.' + crypto_1.default.randomBytes(8).toString('hex') + '.tmp');
+    const songKey = (0, exports.getProgressKey)((0, exports.normalizeSongId)(songInfo) + '_' + (quality || 'unknown'), username);
     const requestedSource = provenance.requestedSource || songInfo.requestedSource || songInfo.source || 'unknown';
     const downloadSource = (0, exports.detectDownloadSource)(url, provenance.downloadSource || songInfo.downloadSource || songInfo.source);
     const sourceName = provenance.sourceName || songInfo.sourceName;
     const result = (0, exports.checkCache)({ ...songInfo, quality, exactQuality: true }, username, false);
+    if (result.path)
+        protectCachePath(result.path);
     if (result.exists && !result.isCollision) {
         const targetFolder = isOnlyDownload ? 'music' : 'cache';
         if (result.folder === targetFolder && result.path) {
+            (0, exports.alignOrphanLyric)(username, (0, exports.normalizeSongId)(songInfo), quality || result.quality, targetFolder);
             await ensureCachedLyrics(songInfo, quality || result.quality, username, isOnlyDownload, result.path, targetFolder, shouldCacheLyric, shouldEmbedLyric);
-            console.log(`[FileCache] Song already exists in ${targetFolder}, skipping download: ${result.filename}`);
+            console.log(`[文件缓存] 歌曲已存在于 ${targetFolder}，跳过下载: ${result.filename}`);
             // 通知前端轮询：目标目录文件已存在，视为立即完成
             exports.cacheProgress.set(songKey, { progress: 100, status: 'exists' });
-            setTimeout(() => exports.cacheProgress.delete(songKey), 30000);
+            expireProgress(songKey);
             return Promise.resolve();
         }
         if (isOnlyDownload && result.folder === 'cache' && result.path) {
@@ -1790,12 +2303,13 @@ const downloadAndCache = async (songInfo, url, quality, username, signal, isOnly
             const actualQuality = inspection.quality || requestedOrCachedQuality;
             const sourceExt = path_1.default.extname(result.filename || result.path) || '.mp3';
             const ext = inspection.extension || sourceExt;
-            const finalBaseName = getFileName(songInfo, actualQuality, isOnlyDownload, username);
+            const finalBaseName = (0, exports.getFileName)(songInfo, actualQuality, isOnlyDownload, username);
             const finalPath = path_1.default.join(dir, finalBaseName + ext);
+            protectCachePath(finalPath);
             if (!fs_1.default.existsSync(finalPath)) {
                 fs_1.default.copyFileSync(result.path, finalPath);
             }
-            const metadata = extractSongMetadata(songInfo);
+            const metadata = (0, exports.extractSongMetadata)(songInfo);
             const id = metadata.id || String(songInfo.id || songInfo.songmid);
             const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
             const cachedItem = (0, exports.getIndexItemByFilename)(result.filename, normalizedUsername);
@@ -1853,27 +2367,78 @@ const downloadAndCache = async (songInfo, url, quality, username, signal, isOnly
                 sampleRate: inspection.sampleRate,
                 bitDepth: inspection.bitDepth,
                 metadataWritable,
-                metadataError: metadataWritable ? undefined : getMetadataUnsupportedMessage(audioContainer)
+                metadataError: metadataWritable ? undefined : getMetadataUnsupportedMessage(audioContainer),
+                nativeIds: cachedItem?.nativeIds || (0, exports.extractNativeIds)(songInfo)
             }, 'music');
             await ensureCachedLyrics(songInfo, actualQuality, username, true, finalPath, 'music', shouldCacheLyric, shouldEmbedLyric);
-            console.log(`[FileCache] Copied cached song to music folder: ${path_1.default.basename(finalPath)}`);
+            (0, exports.alignOrphanLyric)(username, id, actualQuality, 'music');
+            // 音频/歌词/封面都已迁到下载目录，删除缓存副本，避免双份占盘且播放继续命中缓存
+            try {
+                (0, exports.removeCacheFile)(result.filename, normalizedUsername, 'cache');
+                console.log(`[文件缓存] 已删除缓存副本: ${result.filename}`);
+            }
+            catch (e) {
+                console.warn(`[文件缓存] 删除缓存副本失败: ${result.filename}`, e);
+            }
+            console.log(`[文件缓存] 已复制缓存歌曲至下载目录: ${path_1.default.basename(finalPath)}`);
             exports.cacheProgress.set(songKey, { progress: 100, status: 'finished', total: stat.size, received: stat.size });
-            setTimeout(() => exports.cacheProgress.delete(songKey), 30000);
+            expireProgress(songKey);
             return Promise.resolve();
         }
-        console.log(`[FileCache] Song already exists in ${result.folder}, skipping download: ${result.filename}`);
+        console.log(`[文件缓存] 歌曲已存在于 ${result.folder}，跳过下载: ${result.filename}`);
         exports.cacheProgress.set(songKey, { progress: 100, status: 'exists' });
-        setTimeout(() => exports.cacheProgress.delete(songKey), 30000);
+        expireProgress(songKey);
         return Promise.resolve();
     }
     if (signal?.aborted)
         return;
-    console.log(`[FileCache] Starting download for: ${baseName}`);
+    // Q1：缓存未命中时先查 OpenList 是否已有该文件的 verified 备份，有则直接取回，
+    // 避免回源平台重复下载并重新上传（保留平台来源字段，仅用 origin 标记回写管道）。
+    // 该路径对「原生客户端 / Web / Subsonic」等走 lx-server 的请求统一生效——
+    // 因为 OpenList 上传备份本身也是全局触发（见 downloadAndCacheImpl 的 fileCachedUploadListeners），
+    // 故「优先使用 OpenList 取回」不限定 Subsonic。是否启用由 openlist 自身开关（enable + 用户备份配置）决定，
+    // 由 openlist.playback.enable 总开关控制；Subsonic 的入口开关不影响 Web 下载器。
+    if (username) {
+        const targetFolder = isOnlyDownload ? 'music' : 'cache';
+        const restoreResolver = globalThis.lx?.cacheRestoreResolver;
+        protectCachePath(path_1.default.join(dir, baseName + '.mp3'));
+        const restored = restoreResolver ? await restoreResolver(username, targetFolder, dir, baseName, quality || 'unknown', signal) : null;
+        if (restored) {
+            exports.cacheProgress.set(songKey, { progress: 100, status: 'finished', total: restored.size, received: restored.size });
+            expireProgress(songKey);
+            return Promise.resolve();
+        }
+    }
+    if (signal?.aborted)
+        return;
+    // 立即同步占坑标记下载中，关闭“拿到 200 响应前”的并发竞态窗口；
+    // 后续到达的相同 songKey 请求会被上面的守卫跳过，不再重复下载。
+    exports.cacheProgress.set(songKey, { progress: 0, status: 'downloading', total: 0, received: 0, speed: 0, updatedAt: Date.now() });
+    console.log(`[文件缓存] 开始下载歌曲: ${baseName}`);
     return new Promise((resolve, reject) => {
         let req;
+        let fileStream;
         let settled = false;
         let redirectCount = 0;
         const MAX_REDIRECTS = 10;
+        const safeUnlink = (stream, filePath) => {
+            if (!filePath)
+                return;
+            try {
+                if (stream && !stream.destroyed) {
+                    stream.destroy();
+                }
+            }
+            catch { }
+            setTimeout(() => {
+                try {
+                    if (fs_1.default.existsSync(filePath)) {
+                        fs_1.default.unlink(filePath, () => { });
+                    }
+                }
+                catch { }
+            }, 50);
+        };
         const fail = (err) => {
             if (settled)
                 return;
@@ -1892,8 +2457,7 @@ const downloadAndCache = async (songInfo, url, quality, username, signal, isOnly
         const abortHandler = () => {
             if (req)
                 req.destroy();
-            if (fs_1.default.existsSync(tempPath))
-                fs_1.default.unlink(tempPath, () => { });
+            safeUnlink(fileStream, tempPath);
             exports.cacheProgress.delete(songKey);
             settle(() => reject(new Error('Aborted')));
         };
@@ -1913,23 +2477,36 @@ const downloadAndCache = async (songInfo, url, quality, username, signal, isOnly
                     const location = res.headers['location'];
                     res.resume(); // 消费响应体，避免连接挂起
                     if (!location) {
-                        fs_1.default.unlink(tempPath, () => { });
+                        safeUnlink(fileStream, tempPath);
                         fail(new Error(`Status: ${status} (missing Location header)`));
                         return;
                     }
                     if (redirectCount >= MAX_REDIRECTS) {
-                        fs_1.default.unlink(tempPath, () => { });
+                        safeUnlink(fileStream, tempPath);
                         fail(new Error(`Too many redirects (${MAX_REDIRECTS})`));
                         return;
                     }
                     redirectCount++;
-                    const nextUrl = new URL(location, currentUrl).toString();
-                    console.log(`[FileCache] Redirect ${status} -> ${nextUrl} (${redirectCount}/${MAX_REDIRECTS})`);
+                    let nextUrl = '';
+                    try {
+                        nextUrl = new URL(location, currentUrl).toString();
+                    }
+                    catch {
+                        try {
+                            nextUrl = new URL(encodeURI(location), currentUrl).toString();
+                        }
+                        catch (err) {
+                            safeUnlink(fileStream, tempPath);
+                            fail(new Error(`Invalid redirect Location URL: ${location}`));
+                            return;
+                        }
+                    }
+                    console.log(`[文件缓存] 触发重定向 ${status} -> ${nextUrl} (${redirectCount}/${MAX_REDIRECTS})`);
                     downloadFrom(nextUrl);
                     return;
                 }
                 if (status !== 200) {
-                    fs_1.default.unlink(tempPath, () => { });
+                    safeUnlink(fileStream, tempPath);
                     fail(new Error(`Status: ${status}`));
                     return;
                 }
@@ -1949,7 +2526,7 @@ const downloadAndCache = async (songInfo, url, quality, username, signal, isOnly
                     headerExt = '.m4a';
                 else if (contentType.includes('audio/wav'))
                     headerExt = '.wav';
-                const fileStream = fs_1.default.createWriteStream(tempPath);
+                fileStream = fs_1.default.createWriteStream(tempPath);
                 let writeFinished = false;
                 res.on('data', (chunk) => {
                     received += chunk.length;
@@ -1968,12 +2545,12 @@ const downloadAndCache = async (songInfo, url, quality, username, signal, isOnly
                     if (settled)
                         return;
                     if (!writeFinished) {
-                        fs_1.default.unlink(tempPath, () => { });
+                        safeUnlink(fileStream, tempPath);
                         fail(new Error('Download stream closed before write finished'));
                         return;
                     }
                     if (total > 0 && received < total) {
-                        fs_1.default.unlink(tempPath, () => { });
+                        safeUnlink(fileStream, tempPath);
                         fail(new Error(`Download incomplete: ${received}/${total}`));
                         return;
                     }
@@ -1991,11 +2568,36 @@ const downloadAndCache = async (songInfo, url, quality, username, signal, isOnly
                     const inspection = inspectAudioFile(tempPath, quality);
                     ext = inspection.extension || ext;
                     const actualQuality = inspection.quality || quality || 'unknown';
-                    const finalBaseName = getFileName(songInfo, actualQuality, isOnlyDownload, username);
+                    // 试听片段 / 残缺音频防御检查：
+                    // 如果期望时长 > 60s，但下载到的音频时长过短（如网易云等平台返回的 30s-45s 试听片段），拒绝写入缓存
+                    const expectedDurationSec = (0, exports.parseDurationSeconds)(songInfo.interval || songInfo.meta?.interval);
+                    const actualDurationSec = inspection.duration ? Math.round(inspection.duration / 1000) : 0;
+                    if (expectedDurationSec > 60 && actualDurationSec > 0) {
+                        const isTeaser = actualDurationSec < 60 ||
+                            (actualDurationSec < expectedDurationSec * 0.5) ||
+                            (actualDurationSec <= 90 && (expectedDurationSec - actualDurationSec) > 45);
+                        if (isTeaser) {
+                            console.warn(`[文件缓存] 检测到试听片段/音频残缺 (${actualDurationSec}s vs 预期 ${expectedDurationSec}s)，拒绝写入缓存: ${songInfo.name || (0, exports.getFileName)(songInfo, actualQuality, isOnlyDownload, username)}`);
+                            safeUnlink(fileStream, tempPath);
+                            fail(new Error(`试听片段 (${actualDurationSec}s / 预期 ${expectedDurationSec}s)，已拒绝写入缓存`));
+                            return;
+                        }
+                    }
+                    if (expectedDurationSec > 120 && actualDurationSec === 0) {
+                        const stat = fs_1.default.existsSync(tempPath) ? fs_1.default.statSync(tempPath) : null;
+                        if (stat && stat.size < 300 * 1024) {
+                            console.warn(`[文件缓存] 检测到异常过小音频文件 (${stat.size} bytes vs 预期时长 ${expectedDurationSec}s)，拒绝写入缓存: ${songInfo.name || (0, exports.getFileName)(songInfo, actualQuality, isOnlyDownload, username)}`);
+                            safeUnlink(fileStream, tempPath);
+                            fail(new Error(`音频文件过小 (${stat.size} bytes / 预期 ${expectedDurationSec}s)，已拒绝写入缓存`));
+                            return;
+                        }
+                    }
+                    const finalBaseName = (0, exports.getFileName)(songInfo, actualQuality, isOnlyDownload, username);
                     const finalPath = path_1.default.join(dir, finalBaseName + ext);
+                    protectCachePath(finalPath);
                     fs_1.default.rename(tempPath, finalPath, async (err) => {
                         if (err) {
-                            fs_1.default.unlink(tempPath, () => { });
+                            safeUnlink(fileStream, tempPath);
                             fail(err);
                             return;
                         }
@@ -2026,7 +2628,7 @@ const downloadAndCache = async (songInfo, url, quality, username, signal, isOnly
                             }
                         }
                         catch (e) { }
-                        const metadata = extractSongMetadata(songInfo);
+                        const metadata = (0, exports.extractSongMetadata)(songInfo);
                         const id = metadata.id || String(songInfo.id || songInfo.songmid);
                         const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
                         const folderType = isOnlyDownload ? 'music' : 'cache';
@@ -2042,6 +2644,7 @@ const downloadAndCache = async (songInfo, url, quality, username, signal, isOnly
                             bitrate: inspection.bitrate,
                             sampleRate: inspection.sampleRate,
                             bitDepth: inspection.bitDepth,
+                            nativeIds: (0, exports.extractNativeIds)(songInfo)
                         }, folderType);
                         let tagger;
                         let metadataWritable = false;
@@ -2091,22 +2694,35 @@ const downloadAndCache = async (songInfo, url, quality, username, signal, isOnly
                             exports.indexManager.save(normalizedUsername, folderType);
                         }
                         await ensureCachedLyrics(songInfo, actualQuality, username, isOnlyDownload, finalPath, folderType, shouldCacheLyric, shouldEmbedLyric);
+                        (0, exports.alignOrphanLyric)(username, id, actualQuality, folderType);
+                        // [OpenList 备份] 音频落盘后，发中性事件由 openlist 模块订阅并判定是否上传
+                        const lxU = globalThis.lx;
+                        if (lxU?.fileCachedUploadListeners?.length) {
+                            for (const fn of lxU.fileCachedUploadListeners) {
+                                try {
+                                    fn({ user: normalizedUsername, folderType, localPath: finalPath, meta: { source: metadata.source, songmid: id, quality: actualQuality, origin: 'platform' } });
+                                }
+                                catch (e) {
+                                    console.warn('[fileCache] fileCachedUpload listener error:', e);
+                                }
+                            }
+                        }
                         exports.cacheProgress.set(songKey, { progress: 100, status: 'finished', total: total || received, received, speed: 0, updatedAt: Date.now() });
-                        setTimeout(() => exports.cacheProgress.delete(songKey), 30000);
+                        expireProgress(songKey);
                         settle(() => { resolve(); void (0, exports.checkAndCleanupCache)(username); });
                     });
                 });
-                fileStream.on('error', (err) => { fs_1.default.unlink(tempPath, () => { }); fail(err); });
+                fileStream.on('error', (err) => { safeUnlink(fileStream, tempPath); fail(err); });
             });
-            req.on('error', (err) => { fs_1.default.unlink(tempPath, () => { }); fail(err); });
+            req.on('error', (err) => { safeUnlink(fileStream, tempPath); fail(err); });
             req.setTimeout(30000, () => {
+                safeUnlink(fileStream, tempPath);
                 req.destroy(new Error('Download request timeout'));
             });
         };
         downloadFrom(url);
     });
 };
-exports.downloadAndCache = downloadAndCache;
 const normalizeCacheUsername = (username) => (username && username !== '_open' && username !== 'default' ? username : '_open');
 const resolveMusicPath = (root, relativePath) => {
     const resolvedRoot = path_1.default.resolve(root);
@@ -2150,10 +2766,8 @@ const replaceDownloadedMusicItem = async (username, originalItem, songInfo, url,
     const oldAudioPath = resolveMusicPath(root, currentItem.filename);
     if (!fs_1.default.existsSync(oldAudioPath))
         throw new Error('原文件已不存在');
-    const stageId = crypto_1.default.randomBytes(12).toString('hex');
-    const stageUsername = `.remaster-staging/${stageId}`;
-    const stageRoot = (0, exports.getCacheDir)(stageUsername, true);
-    const stageCoverRoot = (0, exports.getCoverCacheDir)(stageUsername);
+    const oldAudioSize = fs_1.default.statSync(oldAudioPath).size;
+    const stageUsername = remasterStaging_1.remasterStaging.create(normalizedUsername, (0, exports.getUserNamingPattern)(normalizedUsername));
     const backupSuffix = `.remaster-${crypto_1.default.randomBytes(6).toString('hex')}.bak`;
     const oldAudioBackup = oldAudioPath + backupSuffix;
     let oldLyricPath = '';
@@ -2168,6 +2782,7 @@ const replaceDownloadedMusicItem = async (username, originalItem, songInfo, url,
     let updatedNewIndex = false;
     let removedOldIndex = false;
     try {
+        const stageRoot = (0, exports.getCacheDir)(stageUsername, true);
         await (0, exports.downloadAndCache)(songInfo, url, quality, stageUsername, signal, true, true, true);
         if (signal?.aborted)
             throw new Error('Aborted');
@@ -2180,6 +2795,9 @@ const replaceDownloadedMusicItem = async (username, originalItem, songInfo, url,
         const sourceStats = fs_1.default.existsSync(sourceAudioPath) ? fs_1.default.statSync(sourceAudioPath) : null;
         if (!sourceStats?.isFile() || sourceStats.size <= 0)
             throw new Error('新音质文件无效或为空');
+        if (sourceStats.size < oldAudioSize) {
+            throw new Error(`新文件（${sourceStats.size} 字节）小于原文件（${oldAudioSize} 字节），音源可能返回了低质量文件，已拒绝替换`);
+        }
         const stagedHasCover = readEmbeddedCoverState(sourceAudioPath);
         const originalCover = stagedHasCover
             ? null
@@ -2191,7 +2809,7 @@ const replaceDownloadedMusicItem = async (username, originalItem, songInfo, url,
             : '';
         const targetSubPath = currentItem.subPath || '';
         const downloadedExtension = path_1.default.extname(downloadedItem.filename) || `.${downloadedItem.ext || 'mp3'}`;
-        const preferredBaseName = getFileName(songInfo, quality, true, normalizedUsername);
+        const preferredBaseName = (0, exports.getFileName)(songInfo, quality, true, normalizedUsername);
         const target = getAvailableRemasterTarget(root, targetSubPath, preferredBaseName, downloadedExtension, oldAudioPath, oldLyricPath, !!((sourceLyricPath && fs_1.default.existsSync(sourceLyricPath)) || (oldLyricPath && fs_1.default.existsSync(oldLyricPath))));
         const targetFilename = target.audioFilename;
         const targetLyricFilename = target.lyricFilename;
@@ -2218,7 +2836,7 @@ const replaceDownloadedMusicItem = async (username, originalItem, songInfo, url,
                 tagger.save();
             }
             catch (e) {
-                console.warn(`[FileCache] Unable to embed the original cover in ${targetFilename}; using external cover cache`);
+                console.warn(`[文件缓存] 无法嵌入原封面 (${targetFilename})，转存为外置封面缓存`);
             }
             finally {
                 try {
@@ -2276,14 +2894,14 @@ const replaceDownloadedMusicItem = async (username, originalItem, songInfo, url,
                 fs_1.default.unlinkSync(oldAudioBackup);
         }
         catch (cleanupError) {
-            console.warn('[FileCache] Failed to remove remaster audio backup:', cleanupError);
+            console.warn('[文件缓存] 清理重制音频备份失败:', cleanupError);
         }
         try {
             if (backedUpOldLyric && fs_1.default.existsSync(oldLyricBackup))
                 fs_1.default.unlinkSync(oldLyricBackup);
         }
         catch (cleanupError) {
-            console.warn('[FileCache] Failed to remove remaster lyric backup:', cleanupError);
+            console.warn('[文件缓存] 清理重制歌词备份失败:', cleanupError);
         }
         return { ...replacementItem };
     }
@@ -2307,25 +2925,18 @@ const replaceDownloadedMusicItem = async (username, originalItem, songInfo, url,
             }
         }
         catch (rollbackError) {
-            console.error('[FileCache] Failed to roll back remaster replacement:', rollbackError);
+            console.error('[文件缓存] 回滚重制替换操作失败:', rollbackError);
         }
         throw err;
     }
     finally {
         exports.indexManager.discard(stageUsername, 'music');
+        exports.indexManager.discard(stageUsername, 'cache');
         try {
-            if (fs_1.default.existsSync(stageRoot))
-                fs_1.default.rmSync(stageRoot, { recursive: true, force: true });
+            remasterStaging_1.remasterStaging.release(stageUsername);
         }
         catch (cleanupError) {
-            console.warn('[FileCache] Failed to clean remaster staging directory:', cleanupError);
-        }
-        try {
-            if (fs_1.default.existsSync(stageCoverRoot))
-                fs_1.default.rmSync(stageCoverRoot, { recursive: true, force: true });
-        }
-        catch (cleanupError) {
-            console.warn('[FileCache] Failed to clean remaster cover staging directory:', cleanupError);
+            console.warn('[文件缓存] 清理重制暂存目录失败:', cleanupError);
         }
     }
 };
@@ -2379,56 +2990,33 @@ const setIndexEmbedLyric = (filename, username, value, metadata) => {
     return false;
 };
 exports.setIndexEmbedLyric = setIndexEmbedLyric;
-const serveCacheFile = (req, res, filename, username) => {
-    const locations = [
-        currentCacheLocation,
-        currentCacheLocation === exports.CACHE_ROOTS.DATA ? exports.CACHE_ROOTS.ROOT : exports.CACHE_ROOTS.DATA
-    ];
-    const roots = ['cache', 'music'];
-    let filePath = '';
-    const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
-    for (const loc of locations) {
-        for (const folder of roots) {
-            const dir = (0, exports.getCacheDir)(normalizedUsername, folder === 'music', loc);
-            const checkPath = path_1.default.join(dir, filename); // [Fix] Allow subfolders
-            if (fs_1.default.existsSync(checkPath)) {
-                filePath = checkPath;
-                break;
+const serveCacheFile = (req, res, filename, username, folder) => {
+    const owner = username && username !== 'default' ? username : '_open';
+    const location = (0, exports.getUserCacheLocation)(owner);
+    for (const loc of [location, location === exports.CACHE_ROOTS.DATA ? exports.CACHE_ROOTS.ROOT : exports.CACHE_ROOTS.DATA]) {
+        for (const target of folder ? [folder] : ['cache', 'music']) {
+            const dir = (0, exports.getCacheDir)(owner, target === 'music', loc);
+            let filenamePath;
+            try {
+                filenamePath = (0, security_1.resolveContainedPath)(dir, filename);
             }
+            catch {
+                res.writeHead(403);
+                res.end('Forbidden');
+                return;
+            }
+            if (!fs_1.default.existsSync(filenamePath))
+                continue;
+            const mime = { '.mp3': 'audio/mpeg', '.flac': 'audio/flac', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.wav': 'audio/wav' };
+            (0, serveFile_1.serveFile)(req, res, filenamePath, mime[path_1.default.extname(filenamePath).toLowerCase()] || 'application/octet-stream');
+            return;
         }
-        if (filePath)
-            break;
     }
-    if (!filePath) {
-        res.writeHead(404);
-        res.end('Not Found');
-        return;
-    }
-    const stat = fs_1.default.statSync(filePath);
-    const ext = path_1.default.extname(filePath).toLowerCase();
-    const mimeTypes = {
-        '.mp3': 'audio/mpeg', '.flac': 'audio/flac', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.wav': 'audio/wav'
-    };
-    const contentType = mimeTypes[ext] || 'application/octet-stream';
-    const range = req.headers.range;
-    if (range) {
-        const parts = range.replace(/bytes=/, "").split("-");
-        const start = parseInt(parts[0], 10);
-        const end = parts[1] ? parseInt(parts[1], 10) : stat.size - 1;
-        const chunksize = (end - start) + 1;
-        res.writeHead(206, {
-            'Content-Range': `bytes ${start}-${end}/${stat.size}`,
-            'Accept-Ranges': 'bytes', 'Content-Length': chunksize, 'Content-Type': contentType,
-        });
-        fs_1.default.createReadStream(filePath, { start, end }).pipe(res);
-    }
-    else {
-        res.writeHead(200, { 'Content-Length': stat.size, 'Content-Type': contentType, 'Accept-Ranges': 'bytes' });
-        fs_1.default.createReadStream(filePath).pipe(res);
-    }
+    res.writeHead(404);
+    res.end('Not Found');
 };
 exports.serveCacheFile = serveCacheFile;
-const getCacheStats = (username) => {
+const getCacheStats = async (username) => {
     const roots = ['cache', 'music'];
     const result = { cache: { totalSize: 0, fileCount: 0 }, music: { totalSize: 0, fileCount: 0 }, totalSize: 0, fileCount: 0 };
     const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
@@ -2436,21 +3024,12 @@ const getCacheStats = (username) => {
         const dir = (0, exports.getCacheDir)(normalizedUsername, folder === 'music');
         if (!fs_1.default.existsSync(dir))
             continue;
-        const files = fs_1.default.readdirSync(dir);
-        const extensions = ['.mp3', '.flac', '.m4a', '.ogg', '.wav', '.lrc'];
-        for (const file of files) {
-            const ext = path_1.default.extname(file).toLowerCase();
-            if (extensions.includes(ext)) {
-                try {
-                    const stats = fs_1.default.statSync(path_1.default.join(dir, file));
-                    result[folder].totalSize += stats.size;
-                    result.totalSize += stats.size;
-                    if (ext !== '.lrc') {
-                        result[folder].fileCount++;
-                        result.fileCount++;
-                    }
-                }
-                catch (e) { }
+        for (const file of await (0, cacheCleanup_1.collectCacheMediaAsync)(dir)) {
+            result[folder].totalSize += file.size;
+            result.totalSize += file.size;
+            if (path_1.default.extname(file.path).toLowerCase() !== '.lrc') {
+                result[folder].fileCount++;
+                result.fileCount++;
             }
         }
     }
@@ -2470,7 +3049,9 @@ const clearAllCache = (username) => {
         for (const file of files) {
             try {
                 const stats = fs_1.default.statSync(path_1.default.join(dir, file));
-                fs_1.default.unlinkSync(path_1.default.join(dir, file));
+                const fp = path_1.default.join(dir, file);
+                fs_1.default.unlinkSync(fp);
+                globalThis.lx?.softDeleteLocalFileByPath?.(fp);
                 deletedCount++;
                 freedSize += stats.size;
             }
@@ -2482,6 +3063,70 @@ const clearAllCache = (username) => {
     return { deletedCount, freedSize };
 };
 exports.clearAllCache = clearAllCache;
+/**
+ * 扫描磁盘上存在、但没有被任何索引条目引用的 .lrc（音质未定时写下的兜底名、改名残留等）
+ */
+const listOrphanLyrics = (username) => {
+    const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    const orphans = [];
+    for (const folder of ['cache', 'music']) {
+        const dir = (0, exports.getCacheDir)(normalizedUsername, folder === 'music');
+        if (!fs_1.default.existsSync(dir))
+            continue;
+        const referenced = new Set(exports.indexManager.getAll(normalizedUsername, folder).map(i => i.lyricFilename).filter(Boolean));
+        for (const relative of collectLyricFiles(dir, dir)) {
+            if (referenced.has(relative))
+                continue;
+            const fullPath = resolveCacheRelativePath(dir, relative);
+            if (!fullPath || !fs_1.default.existsSync(fullPath))
+                continue;
+            const stats = fs_1.default.statSync(fullPath);
+            orphans.push({ filename: relative, folder, size: stats.size, mtime: stats.mtimeMs });
+        }
+    }
+    return orphans;
+};
+exports.listOrphanLyrics = listOrphanLyrics;
+const deleteOrphanLyrics = (items, username) => {
+    const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    let deletedCount = 0;
+    let freedSize = 0;
+    const failures = [];
+    for (const item of items) {
+        const filename = item.filename;
+        try {
+            if (!filename || typeof filename !== 'string')
+                throw new Error('Invalid filename');
+            if (!filename.toLowerCase().endsWith('.lrc'))
+                throw new Error('只允许删除 .lrc 文件');
+            const folders = item.folder ? [item.folder] : ['cache', 'music'];
+            let removed = false;
+            for (const folder of folders) {
+                const dir = (0, exports.getCacheDir)(normalizedUsername, folder === 'music');
+                const fullPath = resolveCacheRelativePath(dir, filename);
+                if (!fullPath || !fs_1.default.existsSync(fullPath))
+                    continue;
+                const referenced = exports.indexManager.getAll(normalizedUsername, folder).some(i => i.lyricFilename === filename);
+                if (referenced)
+                    throw new Error(`${filename} 仍被索引引用，请先用缓存列表删除`);
+                const size = fs_1.default.statSync(fullPath).size;
+                fs_1.default.unlinkSync(fullPath);
+                (0, exports.cleanEmptyParentDirs)(fullPath, dir);
+                freedSize += size;
+                removed = true;
+            }
+            if (!removed)
+                throw new Error('File not found');
+            deletedCount++;
+            console.log(`[文件缓存] 已删除未引用歌词: ${filename}`);
+        }
+        catch (e) {
+            failures.push({ filename, message: e?.message || 'Delete failed' });
+        }
+    }
+    return { deletedCount, freedSize, failures };
+};
+exports.deleteOrphanLyrics = deleteOrphanLyrics;
 const clearLyricCache = (username) => {
     const roots = ['cache', 'music'];
     let deletedCount = 0;
@@ -2513,48 +3158,176 @@ const clearLyricCache = (username) => {
     return { deletedCount, freedSize };
 };
 exports.clearLyricCache = clearLyricCache;
-const checkAndCleanupCache = async (username) => {
-    const config = global.lx.config;
-    if (!config || !config['user.enableCacheSizeLimit'])
-        return;
-    const { totalSize } = (0, exports.getCacheStats)(username);
-    const limitBytes = (config['user.cacheSizeLimit'] || 2000) * 1024 * 1024;
-    if (totalSize <= limitBytes)
-        return;
-    const roots = ['cache', 'music'];
-    const allFiles = [];
+/**
+ * 清理过期的 .tmp 临时下载文件
+ * @param username 用户名（可选）
+ * @param maxAgeMs 最大存活时间（默认 10 分钟）
+ */
+const cleanupStaleTempFiles = async (username, maxAgeMs = 10 * 60 * 1000) => {
     const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    const roots = ['cache', 'music'];
+    const now = Date.now();
+    let cleanedCount = 0;
     for (const folder of roots) {
         const dir = (0, exports.getCacheDir)(normalizedUsername, folder === 'music');
         if (!fs_1.default.existsSync(dir))
             continue;
-        const files = fs_1.default.readdirSync(dir);
-        for (const file of files) {
-            try {
-                const filePath = path_1.default.join(dir, file);
-                const stats = fs_1.default.statSync(filePath);
-                allFiles.push({ path: filePath, size: stats.size, mtime: stats.mtime.getTime() });
-            }
-            catch (e) { }
-        }
-    }
-    allFiles.sort((a, b) => a.mtime - b.mtime);
-    let currentSize = totalSize;
-    const targetSize = limitBytes * 0.95;
-    let deletedCount = 0;
-    for (const file of allFiles) {
-        if (currentSize <= targetSize)
-            break;
         try {
-            fs_1.default.unlinkSync(file.path);
-            currentSize -= file.size;
-            deletedCount++;
+            const scanAndClean = (currentDir) => {
+                if (!fs_1.default.existsSync(currentDir))
+                    return;
+                const entries = fs_1.default.readdirSync(currentDir, { withFileTypes: true });
+                for (const entry of entries) {
+                    const fullPath = path_1.default.join(currentDir, entry.name);
+                    if (entry.isDirectory()) {
+                        scanAndClean(fullPath);
+                    }
+                    else if (entry.isFile() && entry.name.endsWith('.tmp')) {
+                        try {
+                            const stat = fs_1.default.statSync(fullPath);
+                            if (now - stat.mtimeMs > maxAgeMs) {
+                                fs_1.default.unlinkSync(fullPath);
+                                cleanedCount++;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            };
+            scanAndClean(dir);
         }
-        catch (e) { }
+        catch (e) {
+            console.warn(`[文件缓存] 清理临时文件失败 (${dir}):`, e);
+        }
     }
-    console.log(`[FileCache] Cleaned up ${deletedCount} files for ${normalizedUsername}`);
+    if (cleanedCount > 0) {
+        console.log(`[文件缓存] [${normalizedUsername}] 已清理 ${cleanedCount} 个遗留 .tmp 临时文件`);
+    }
+    return cleanedCount;
+};
+exports.cleanupStaleTempFiles = cleanupStaleTempFiles;
+const cacheCleanupJobs = new Map();
+const cleanupUserCache = (username, location, expire) => {
+    const directory = (0, exports.getCacheDir)(username, false, location);
+    const key = path_1.default.resolve(directory);
+    const pending = cacheCleanupJobs.get(key);
+    if (pending) {
+        pending.expire ||= expire;
+        return pending.promise;
+    }
+    const state = { expire, promise: Promise.resolve() };
+    state.promise = Promise.resolve().then(async () => {
+        do {
+            const runExpiration = state.expire;
+            state.expire = false;
+            await runUserCacheCleanup(username, location, directory, runExpiration);
+        } while (state.expire);
+    }).finally(() => { cacheCleanupJobs.delete(key); });
+    cacheCleanupJobs.set(key, state);
+    return state.promise;
+};
+const runUserCacheCleanup = async (username, location, directory, expire) => {
+    if (global.lx?.restoreMaintenance)
+        return;
+    const config = global.lx.config;
+    const limit = Number(config['user.cacheSizeLimit']);
+    const days = Number(config['cache.maxAgeDays'] ?? 14);
+    const limitBytes = config['user.enableCacheSizeLimit'] && Number.isFinite(limit) && limit > 0 ? limit * 1024 * 1024 : undefined;
+    const retentionMs = expire && Number.isFinite(days) && days > 0 ? days * 86400000 : undefined;
+    if (limitBytes === undefined && retentionMs === undefined)
+        return;
+    const lx = globalThis.lx;
+    const getProtectedPaths = () => {
+        const activePaths = lx.getActiveBackupLocalPaths?.() || new Set();
+        return new Set(Array.from(activePaths, file => path_1.default.resolve(file)));
+    };
+    const deleted = new Set();
+    try {
+        const result = await (0, cacheCleanup_1.cleanupCacheDirectory)(directory, {
+            limitBytes, retentionMs, protectedPaths: getProtectedPaths(), refreshProtectedPaths: getProtectedPaths,
+            isProtected: file => cacheUsageGuard.protects(file),
+            shouldStop: () => !!global.lx?.restoreMaintenance,
+            onDeleted(file) {
+                deleted.add(path_1.default.relative(directory, file).replace(/\\/g, '/'));
+                try {
+                    lx.softDeleteLocalFileByPath?.(file);
+                }
+                catch (error) {
+                    console.error('[cache] backup deletion notification failed:', error);
+                }
+            },
+        });
+        if (result.deletedCount)
+            console.log(`[cache] ${location}/${username}: removed ${result.deletedCount} cache files`);
+    }
+    finally {
+        // Process the shared, current index once, including entries added during asynchronous traversal.
+        if (deleted.size) {
+            const index = exports.indexManager.load(username, 'cache', location);
+            let changed = false;
+            for (const [key, item] of index) {
+                if (deleted.has(item.filename) && !fs_1.default.existsSync(path_1.default.join(directory, item.filename))) {
+                    index.delete(key);
+                    changed = true;
+                }
+                else if (item.lyricFilename && deleted.has(item.lyricFilename) && !fs_1.default.existsSync(path_1.default.join(directory, item.lyricFilename))) {
+                    item.lyricFilename = undefined;
+                    item.hasLyric = false;
+                    changed = true;
+                }
+            }
+            if (changed)
+                exports.indexManager.save(username, 'cache', location);
+        }
+    }
+};
+const checkAndCleanupCache = async (username) => {
+    if ((0, remasterStaging_1.isRemasterStage)(username))
+        return;
+    const normalized = username && username !== 'default' ? username : '_open';
+    try {
+        await cleanupUserCache(normalized, (0, exports.getUserCacheLocation)(normalized), false);
+    }
+    catch (error) {
+        console.error('[文件缓存] 空间清理失败:', error);
+    }
 };
 exports.checkAndCleanupCache = checkAndCleanupCache;
+// Sweep both locations and inactive users. Each user/location has an independent quota.
+const cleanupAllCaches = async () => {
+    const seen = new Set();
+    for (const location of [exports.CACHE_ROOTS.ROOT, exports.CACHE_ROOTS.DATA]) {
+        const root = path_1.default.resolve(location === exports.CACHE_ROOTS.DATA ? global.lx.dataPath : process.cwd(), 'cache');
+        if (seen.has(root))
+            continue;
+        seen.add(root);
+        try {
+            if (!fs_1.default.existsSync(root) || fs_1.default.lstatSync(root).isSymbolicLink())
+                continue;
+            for (const entry of fs_1.default.readdirSync(root, { withFileTypes: true })) {
+                if (!entry.isDirectory() || entry.name === 'default')
+                    continue;
+                try {
+                    await cleanupUserCache(entry.name, location, true);
+                }
+                catch (error) {
+                    console.error('[文件缓存] 自动清理失败:', error);
+                }
+            }
+        }
+        catch (error) {
+            console.error('[文件缓存] 扫描缓存目录失败:', error);
+        }
+    }
+};
+exports.cleanupAllCaches = cleanupAllCaches;
+// 启动 5 秒后自动扫描并清理系统遗留的过期 .tmp 文件
+setTimeout(() => {
+    try {
+        void (0, exports.cleanupStaleTempFiles)();
+    }
+    catch { }
+}, 5000);
 /**
  * Switch files between 'cache' and 'music' folders
  */
@@ -2584,14 +3357,14 @@ const switchFolder = async (filenames, username) => {
             }
         }
         if (!sourceFolder || !item) {
-            console.log(`[FileCache][DEBUG] switchFolder: not found in indexes`, { filename, inCache: !!inCache, inMusic: !!inMusic });
+            console.log(`[文件缓存][调试] 目录切换: 索引中未找到文件`, { filename, inCache: !!inCache, inMusic: !!inMusic });
             failCount++;
             continue;
         }
         const targetFolder = sourceFolder === 'cache' ? 'music' : 'cache';
         // [Constraint] Cannot move from music subfolder to cache
         if (sourceFolder === 'music' && item.subPath && item.subPath !== '') {
-            console.log(`[FileCache] Move blocked: ${filename} is in a subfolder and cannot move to cache.`);
+            console.log(`[文件缓存] 移动已被拦截: ${filename} 位于分类子目录中，不支持直接移入缓存目录`);
             failCount++;
             continue;
         }
@@ -2600,10 +3373,10 @@ const switchFolder = async (filenames, username) => {
         const sourcePath = path_1.default.join(sourceDir, filename);
         const targetPath = path_1.default.join(targetDir, filename);
         try {
-            console.log(`[FileCache][DEBUG] switchFolder start`, { filename, sourceFolder, targetFolder, sourcePath, targetPath });
+            console.log(`[文件缓存][调试] 开始切换目录`, { filename, sourceFolder, targetFolder, sourcePath, targetPath });
             const srcExists = fs_1.default.existsSync(sourcePath);
             const tgtExists = fs_1.default.existsSync(targetPath);
-            console.log(`[FileCache][DEBUG] existence`, { filename, srcExists, tgtExists });
+            console.log(`[文件缓存][调试] 文件存在性校验`, { filename, srcExists, tgtExists });
             if (srcExists) {
                 // Ensure target directory exists (including any nested subfolders)
                 const targetPathDir = path_1.default.dirname(targetPath);
@@ -2611,18 +3384,18 @@ const switchFolder = async (filenames, username) => {
                     fs_1.default.mkdirSync(targetPathDir, { recursive: true });
                 // Check collision in target folder
                 if (fs_1.default.existsSync(targetPath)) {
-                    console.log(`[FileCache] Move conflict: ${filename} already exists in ${targetFolder}, skipping.`);
+                    console.log(`[文件缓存] 移动冲突: ${filename} 已存在于 ${targetFolder}，跳过`);
                     failCount++;
                     continue;
                 }
                 // Move audio file
                 try {
                     safeRenameSync(sourcePath, targetPath);
-                    console.log(`[FileCache][DEBUG] moved audio`, { filename, sourcePath, targetPath });
+                    console.log(`[文件缓存][调试] 音频文件已移动`, { filename, sourcePath, targetPath });
                 }
                 catch (moveErr) {
                     const errMsg = moveErr instanceof Error ? moveErr.stack : String(moveErr);
-                    console.error(`[FileCache][ERROR] move audio failed for ${filename}:`, errMsg);
+                    console.error(`[文件缓存][错误] 移动音频文件失败 (${filename}):`, errMsg);
                     failCount++;
                     continue;
                 }
@@ -2638,32 +3411,34 @@ const switchFolder = async (filenames, username) => {
                             fs_1.default.unlinkSync(targetLrcPath);
                         try {
                             safeRenameSync(sourceLrcPath, targetLrcPath);
-                            console.log(`[FileCache][DEBUG] moved lyric`, { filename, sourceLrcPath, targetLrcPath });
+                            console.log(`[文件缓存][调试] 歌词文件已移动`, { filename, sourceLrcPath, targetLrcPath });
                         }
                         catch (lrErr) {
                             const errMsg = lrErr instanceof Error ? lrErr.stack : String(lrErr);
-                            console.error(`[FileCache][ERROR] move lyric failed for ${filename}:`, errMsg);
+                            console.error(`[文件缓存][错误] 移动歌词文件失败 (${filename}):`, errMsg);
                         }
                     }
                     else {
-                        console.log(`[FileCache][DEBUG] lyric not found`, { filename, sourceLrcPath });
+                        console.log(`[文件缓存][调试] 未找到关联歌词文件`, { filename, sourceLrcPath });
                     }
                 }
                 // Update Index
                 const removed = exports.indexManager.remove(normalizedUsername, item.id, sourceFolder, item.quality);
-                console.log(`[FileCache][DEBUG] index remove result`, { filename, removed });
+                console.log(`[文件缓存][调试] 索引移除结果`, { filename, removed });
                 item.folder = targetFolder;
                 exports.indexManager.update(normalizedUsername, item, targetFolder);
+                // 清理源位置可能变空的歌单/分类目录
+                (0, exports.cleanEmptyParentDirs)(sourcePath, sourceDir);
                 successCount++;
             }
             else {
-                console.log(`[FileCache][DEBUG] source missing`, { filename, sourcePath });
+                console.log(`[文件缓存][调试] 源文件不存在`, { filename, sourcePath });
                 failCount++;
             }
         }
         catch (e) {
             const errMsg = e instanceof Error ? e.stack : String(e);
-            console.error(`[FileCache] Failed to move ${filename}:`, errMsg);
+            console.error(`[文件缓存] 移动文件失败 (${filename}):`, errMsg);
             failCount++;
         }
     }
@@ -2674,7 +3449,7 @@ const switchBaseLocation = async (filenames, username) => {
     const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
     let successCount = 0;
     let failCount = 0;
-    const sourceLoc = currentCacheLocation;
+    const sourceLoc = (0, exports.getUserCacheLocation)(normalizedUsername);
     const targetLoc = sourceLoc === exports.CACHE_ROOTS.DATA ? exports.CACHE_ROOTS.ROOT : exports.CACHE_ROOTS.DATA;
     const folders = ['cache', 'music'];
     // Helper to get dir for a specific location
@@ -2712,7 +3487,7 @@ const switchBaseLocation = async (filenames, username) => {
                     fs_1.default.mkdirSync(targetPathDir, { recursive: true });
                 // Check collision in target location
                 if (fs_1.default.existsSync(targetPath)) {
-                    console.log(`[FileCache] Base move conflict: ${filename} already exists at ${targetLoc}, skipping.`);
+                    console.log(`[文件缓存] 根路径迁移冲突: ${filename} 已存在于目标位置 ${targetLoc}，跳过`);
                     failCount++;
                     continue;
                 }
@@ -2735,6 +3510,8 @@ const switchBaseLocation = async (filenames, username) => {
                 exports.indexManager.remove(normalizedUsername, item.id, sourceFolder, item.quality, sourceLoc);
                 // item is now in the other location's index
                 exports.indexManager.update(normalizedUsername, item, sourceFolder, targetLoc);
+                // 清理源位置可能变空的歌单/分类目录
+                (0, exports.cleanEmptyParentDirs)(sourcePath, sourceDir);
                 successCount++;
             }
             else {
@@ -2742,7 +3519,7 @@ const switchBaseLocation = async (filenames, username) => {
             }
         }
         catch (e) {
-            console.error(`[FileCache] Failed to move ${filename} from ${sourceLoc} to ${targetLoc}:`, e);
+            console.error(`[文件缓存] 迁移文件失败 (${filename} 从 ${sourceLoc} 到 ${targetLoc}):`, e);
             failCount++;
         }
     }
@@ -2809,7 +3586,7 @@ const categorizeFiles = async (filenames, targetSubPath, username) => {
     for (const filename of filenames) {
         const item = allItems.find(i => i.filename === filename);
         if (!item) {
-            console.warn(`[FileCache] Categorize: item not found for ${filename}`);
+            console.warn(`[文件缓存] 分类归档: 未在索引中找到歌曲 ${filename}`);
             failCount++;
             continue;
         }
@@ -2839,6 +3616,8 @@ const categorizeFiles = async (filenames, targetSubPath, username) => {
                     const lrcExt = path_1.default.extname(item.lyricFilename) || '.lrc';
                     item.lyricFilename = newFilename.substring(0, newFilename.length - musicExt.length) + lrcExt;
                 }
+                // 清理原分类目录如果已变空
+                (0, exports.cleanEmptyParentDirs)(oldPath, root);
             }
             else {
                 failCount++;
@@ -2847,7 +3626,7 @@ const categorizeFiles = async (filenames, targetSubPath, username) => {
             successCount++;
         }
         catch (e) {
-            console.error('[FileCache] Categorize failed for ' + filename + ':', e);
+            console.error('[文件缓存] 分类归档操作失败 (' + filename + '):', e);
             failCount++;
         }
     }
@@ -2871,7 +3650,7 @@ const renameSubDirectory = (username, folder, oldSubPath, newSubPath) => {
         safeRenameSync(oldDir, newDir);
     }
     catch (e) {
-        console.error('[FileCache] Rename directory failed:', e);
+        console.error('[文件缓存] 重命名目录失败:', e);
         return { success: false, message: e?.message || '重命名目录失败' };
     }
     // Update indexes
@@ -2919,7 +3698,7 @@ const deleteSubDirectory = (username, folder, subPath, deleteSongs) => {
             fs_1.default.rmSync(targetDir, { recursive: true, force: true });
         }
         catch (e) {
-            console.error('[FileCache] Delete directory physically failed:', e);
+            console.error('[文件缓存] 物理删除分类目录失败:', e);
             return { success: false, message: e?.message || '删除物理目录失败' };
         }
         return { success: true, affectedCount: affectedItems.length, action: 'deleted' };
@@ -2951,7 +3730,7 @@ const deleteSubDirectory = (username, folder, subPath, deleteSongs) => {
                 movedCount++;
             }
             catch (e) {
-                console.error('[FileCache] Move song to root failed:', item.filename, e);
+                console.error('[文件缓存] 移动歌曲至根目录失败 (' + item.filename + '):', e);
             }
         }
         exports.indexManager.save(normalizedUsername, folder);
@@ -2960,9 +3739,136 @@ const deleteSubDirectory = (username, folder, subPath, deleteSongs) => {
             fs_1.default.rmSync(targetDir, { recursive: true, force: true });
         }
         catch (e) {
-            console.warn('[FileCache] Delete emptied dir warning:', e);
+            console.warn('[文件缓存] 删除已清空分类目录警告:', e);
         }
         return { success: true, affectedCount: movedCount, action: 'moved_to_root' };
     }
 };
 exports.deleteSubDirectory = deleteSubDirectory;
+
+
+// ===== 缓存方式: 链接记录(link 模式, 只存取链 URL/元数据, 不下载音频本体) =====
+const userStrSettingMap = new Map();
+const getUserSettingStr = (username, key, fallback) => {
+    const normalizedUsername = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    const cacheKey = normalizedUsername + '::' + key;
+    if (userStrSettingMap.has(cacheKey)) return userStrSettingMap.get(cacheKey);
+    let value = fallback;
+    try {
+        const userSpace = (0, user_1.getUserSpace)(normalizedUsername);
+        const settingsPath = path_1.default.join(userSpace.dataManage.userDir, 'settings.json');
+        if (fs_1.default.existsSync(settingsPath)) {
+            const settings = JSON.parse(fs_1.default.readFileSync(settingsPath, 'utf8'));
+            if (settings && typeof settings[key] === 'string' && settings[key]) value = settings[key];
+        }
+    } catch (e) { }
+    userStrSettingMap.set(cacheKey, value);
+    return value;
+};
+exports.getUserSettingStr = getUserSettingStr;
+
+// 缓存方式: 'file' 音乐文件落盘(默认) | 'link' 仅存链接记录
+const getCacheMode = (username) => {
+    const m = getUserSettingStr(username, 'cacheMode', 'file');
+    return m === 'link' ? 'link' : 'file';
+};
+exports.getCacheMode = getCacheMode;
+
+// link 记录索引: normalizedUsername -> Map<id_quality, LinkItem>; 落盘 link_index.json 到 cache 目录
+const linkIndexes = new Map();
+const getLinkIndexFile = (username) => path_1.default.join(getCacheDir(username, false), 'link_index.json');
+const loadLinkIndex = (username) => {
+    const n = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    if (linkIndexes.has(n)) return linkIndexes.get(n);
+    const file = getLinkIndexFile(n);
+    let index = new Map();
+    if (fs_1.default.existsSync(file)) {
+        try { index = new Map(Object.entries(JSON.parse(fs_1.default.readFileSync(file, 'utf8')))); }
+        catch (e) { index = new Map(); }
+    }
+    linkIndexes.set(n, index);
+    return index;
+};
+const saveLinkIndex = (username) => {
+    const n = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    const index = linkIndexes.get(n);
+    if (!index) return;
+    try { fs_1.default.writeFileSync(getLinkIndexFile(n), JSON.stringify(Object.fromEntries(index), null, 2)); }
+    catch (e) { console.error('[链接缓存索引] 保存失败:', e); }
+};
+
+const saveLinkRecord = (username, songInfo, url, meta, lyric) => {
+    const n = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    const id = normalizeSongId(songInfo);
+    const quality = songInfo.quality || 'unknown';
+    const index = loadLinkIndex(n);
+    const item = {
+        id,
+        name: songInfo.name || '',
+        singer: songInfo.singer || '',
+        album: songInfo.album || songInfo.al || '',
+        source: songInfo.source || '',
+        songmid: songInfo.songmid || songInfo.songId || '',
+        quality,
+        url,
+        sourceName: (meta && meta.sourceName) || '',
+        requestedSource: (meta && meta.requestedSource) || songInfo.source || '',
+        lyric: lyric || '',
+        cachedAt: Date.now()
+    };
+    index.set(`${id}_${quality}`, item);
+    saveLinkIndex(n);
+    return item;
+};
+exports.saveLinkRecord = saveLinkRecord;
+
+const checkLinkRecord = (songInfo, username) => {
+    const n = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    const id = normalizeSongId(songInfo);
+    const quality = songInfo.quality || 'unknown';
+    const index = loadLinkIndex(n);
+    let item = index.get(`${id}_${quality}`);
+    if (!item && !songInfo.exactQuality) {
+        const prefix = `${id}_`;
+        for (const [k, v] of index.entries()) {
+            if (k === id || k.startsWith(prefix)) { item = v; break; }
+        }
+    }
+    if (!item || !item.url) return { exists: false };
+    return {
+        exists: true,
+        link: true,
+        url: item.url,
+        quality: item.quality,
+        name: item.name,
+        singer: item.singer,
+        sourceName: item.sourceName,
+        source: item.source,
+        songmid: item.songmid,
+        lyric: item.lyric || '',
+        foundIn: n
+    };
+};
+exports.checkLinkRecord = checkLinkRecord;
+
+const removeLinkRecord = (username, songId, quality) => {
+    const n = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    const index = loadLinkIndex(n);
+    if (quality) { index.delete(`${songId}_${quality}`); }
+    else { for (const k of [...index.keys()]) { if (k === songId || k.startsWith(`${songId}_`)) index.delete(k); } }
+    saveLinkIndex(n);
+};
+exports.removeLinkRecord = removeLinkRecord;
+
+const listLinkRecords = (username) => {
+    const n = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    return [...loadLinkIndex(n).values()];
+};
+exports.listLinkRecords = listLinkRecords;
+
+const clearLinkRecords = (username) => {
+    const n = (username && username !== '_open' && username !== 'default') ? username : '_open';
+    linkIndexes.set(n, new Map());
+    saveLinkIndex(n);
+};
+exports.clearLinkRecords = clearLinkRecords;

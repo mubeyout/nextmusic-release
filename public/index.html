@@ -189,19 +189,6 @@
                         <div class="field" style="margin:0"><label>默认配额(MB)</label><div class="cfg-btns"><input type="number" class="inp" id="quota-default" style="width:140px" min="0"><button class="mini" id="quota-default-btn">保存</button></div></div>
                     </div>
                 </div>
-                <div class="glass" style="margin-bottom:16px;padding:16px 18px">
-                    <div class="lib-grid" style="align-items:center">
-                        <div class="field" style="margin:0">
-                            <label>注册授权码</label>
-                            <div class="cfg-btns">
-                                <input type="number" class="inp" id="invite-count" style="width:90px" min="1" max="50" value="1" title="生成数量">
-                                <input type="text" class="inp" id="invite-note" style="width:170px" placeholder="备注（可选）">
-                                <button class="mini primary" onclick="app.createInviteCodes()">生成授权码</button>
-                            </div>
-                        </div>
-                    </div>
-                    <div id="invite-codes-list" style="margin-top:12px"></div>
-                </div>
                 <div class="glass hidden" id="user-requests-box" style="margin-bottom:16px;padding:16px 18px">
                     <h3 style="margin:0 0 10px">待审批申请</h3>
                     <div id="user-requests"></div>

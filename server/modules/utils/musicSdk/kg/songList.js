@@ -705,13 +705,11 @@ exports.default = {
             // fix https://www.kugou.com/songlist/xxx/?uid=xxx&chl=qq_client&cover=http%3A%2F%2Fimge.kugou.com%xxx.jpg&iszlist=1
             return this.getUserListDetail(id.replace(/^.*?http/, 'http'), page);
         }
-        else if (/^\d+$/.test(id)) {
-            return this.getUserListDetailByCode(id);
-        }
         else if (id.startsWith('id_')) {
             id = id.replace('id_', '');
         }
-        // if ((/[?&:/]/.test(id))) id = id.replace(this.regExps.listDetailLink, '$1')
+        // 纯数字 specialid 直接走 HTML 详情通道；旧 getUserListDetailByCode
+        // 依赖的 t.kugou.com 内部命令接口已失效（固定 key/mid 被风控），不再作为主路径
         return this.getListDetailBySpecialId(id, page);
     },
     filterData(rawList) {

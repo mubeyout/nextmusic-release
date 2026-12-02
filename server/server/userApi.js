@@ -383,7 +383,16 @@ async function loadUserApi(apiInfo) {
                     return decontextify(result);
                 }
                 catch (e) {
-                    console.error(`[UserApi-${fullApiInfo.name}] callRequest Error:`, e.message);
+                    const mi = info?.musicInfo || {};
+                    const ctx = [
+                        `action=${action}`,
+                        `平台=${source}`,
+                        `歌名=${mi.name || ''}`,
+                        `歌手=${mi.singer || ''}`,
+                        mi.songmid ? `songmid=${mi.songmid}` : '',
+                        mi.hash ? `hash=${mi.hash}` : ''
+                    ].filter(Boolean).join(' ');
+                    console.error(`[UserApi-${fullApiInfo.name}] callRequest Error ${ctx}:`, e.message);
                     throw e;
                 }
             }
@@ -629,18 +638,30 @@ async function callUserApiGetMusicUrl(source, songInfo, quality, clientUsername,
             await onProgress({ name: '系统', status: 'fail', message: errMsg });
         const err = new Error(errMsg);
         err.allSourcesExhausted = true;
+        err.source = source;
+        // 有排除记录说明前面的源已试过且失败 → 上游不可用；否则是未配置/全禁用 → 无源
+        err.reason = hasExcluded ? 'upstream_unavailable' : 'no_source';
         throw err;
     }
     // 逻辑分歧：
     // 1. 如果只有一个源支持 -> 重试 3 次
     // 2. 如果有多个源支持 -> 每个源试一次 (轮询)
     const attempts = [];
+    // 歌曲上下文摘要：失败留痕用，便于在日志里定位是哪首歌/哪个标识/什么音质
+    const songCtx = [
+        `平台=${source}`,
+        `歌名=${normalizedSongInfo.name || ''}`,
+        `歌手=${normalizedSongInfo.singer || ''}`,
+        normalizedSongInfo.songmid ? `songmid=${normalizedSongInfo.songmid}` : '',
+        normalizedSongInfo.hash ? `hash=${normalizedSongInfo.hash}` : '',
+        `音质=${quality || ''}`
+    ].filter(Boolean).join(' ');
     if (supportedCount === 1) {
         const api = candidates[0];
         const maxRetries = 3;
         for (let i = 0; i < maxRetries; i++) {
             try {
-                console.log(`[UserApi] 尝试 ${api.info.name} 获取 ${source} 音乐链接 (第 ${i + 1}/${maxRetries} 次, Owner: ${api.info.owner})`);
+                console.log(`[UserApi] 尝试 ${api.info.name} 获取 ${source} 音乐链接 (第 ${i + 1}/${maxRetries} 次, Owner: ${api.info.owner}) ${songCtx}`);
                 const url = await api.callRequest('musicUrl', source, {
                     musicInfo: normalizedSongInfo,
                     quality: quality,
@@ -654,9 +675,9 @@ async function callUserApiGetMusicUrl(source, songInfo, quality, clientUsername,
                 return { url, type: quality, sourceName: api.info.name, sourceId: api.info.id, attempts, hasMoreSources: false };
             }
             catch (error) {
-                console.error(`[UserApi] ${api.info.name} 失败 (第 ${i + 1}/${maxRetries} 次):`, `音源日志：${error.message}`);
+                console.error(`[UserApi] ${api.info.name} 失败 (第 ${i + 1}/${maxRetries} 次) ${songCtx}:`, `音源日志：${error.message}`);
                 lastError = error;
-                const att = { name: api.info.name, status: 'fail', message: `第 ${i + 1} 次尝试失败,音源日志：${error.message}` };
+                const att = { name: api.info.name, status: 'fail', message: `第 ${i + 1} 次尝试失败, ${songCtx}, 音源日志：${error.message}` };
                 attempts.push(att);
                 if (onProgress)
                     await onProgress(att);
@@ -672,7 +693,7 @@ async function callUserApiGetMusicUrl(source, songInfo, quality, clientUsername,
         for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
             const api = candidates[candidateIndex];
             try {
-                console.log(`[UserApi] 尝试 ${api.info.name} 获取 ${source} 音乐链接 (Owner: ${api.info.owner})`);
+                console.log(`[UserApi] 尝试 ${api.info.name} 获取 ${source} 音乐链接 (Owner: ${api.info.owner}) ${songCtx}`);
                 const url = await api.callRequest('musicUrl', source, {
                     musicInfo: normalizedSongInfo,
                     quality: quality,
@@ -693,9 +714,9 @@ async function callUserApiGetMusicUrl(source, songInfo, quality, clientUsername,
                 };
             }
             catch (error) {
-                console.error(`[UserApi] ${api.info.name} 失败:`, `音源日志：${error.message}`);
+                console.error(`[UserApi] ${api.info.name} 失败 ${songCtx}:`, `音源日志：${error.message}`);
                 lastError = error;
-                const att = { name: api.info.name, status: 'fail', message: `音源日志：${error.message}` };
+                const att = { name: api.info.name, status: 'fail', message: `${songCtx}, 音源日志：${error.message}` };
                 attempts.push(att);
                 if (onProgress)
                     await onProgress(att);
@@ -708,6 +729,8 @@ async function callUserApiGetMusicUrl(source, songInfo, quality, clientUsername,
         : `已尝试了 ${supportedCount} 个支持 ${source} 平台的源，但全部解析失败`;
     const finalError = new Error(`${detailMsg} (音源日志: ${lastError?.message})`);
     finalError.attempts = attempts;
+    finalError.source = source;
+    finalError.reason = 'upstream_unavailable';
     throw finalError;
 }
 // 辅助函数：加载指定目录下的源

@@ -213,9 +213,16 @@ exports.default = {
             },
         });
         const { body } = await requestObj_listDetail.promise;
-        if (body.code !== this.successCode)
+        const cdlist = body && Array.isArray(body.cdlist) ? body.cdlist[0] : null;
+        if (body.code !== this.successCode || !cdlist) {
+            // 私密/下架/风控（如 subcode 4000 check privacy error）：cdlist 缺失，
+            // 重试耗尽后给出明确文案，避免读取 undefined 崩溃
+            if (tryNum >= 2) {
+                const reason = body && (body.msg || (body.subcode != null ? `subcode ${body.subcode}` : ''));
+                return Promise.reject(new Error(`歌单不可见或已下架${reason ? `: ${reason}` : ''}`));
+            }
             return this.getListDetail(id, ++tryNum);
-        const cdlist = body.cdlist[0];
+        }
         return {
             list: this.filterListDetail(cdlist.songlist),
             page: 1,

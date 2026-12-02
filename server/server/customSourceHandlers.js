@@ -62,7 +62,7 @@ async function handleValidate(req, res) {
         const body = await readBody(req);
         const { script, username, allowUnsafeVM } = JSON.parse(body);
         // 鉴权逻辑：只有已登录用户（非 default）可以免密码验证
-        const targetOwner = (username && username !== 'default') ? username : 'open';
+        const targetOwner = resolveOwner(username);
         if (targetOwner === 'open') {
             const auth = req.headers['x-frontend-auth'];
             if (auth !== global.lx.config['frontend.password']) {
@@ -147,9 +147,15 @@ async function getScriptInfo(scriptContent, allowUnsafeVM = false) {
 function getSourceDir(username) {
     const dataPath = process.env.DATA_PATH || path.join(process.cwd(), 'data');
     const root = path.join(dataPath, 'users', 'source');
-    // 如果 username 是 'open' 或 'default' 或空，则映射到 '_open'
-    const targetDirName = (username && username !== 'default' && username !== 'open') ? username : '_open';
+    let targetDirName;
+    if (username === 'open') targetDirName = '_open';        // 公开源(管理员维护)
+    else if (!username || username === 'default') targetDirName = '_local'; // 匿名本机本地源(免登录添加,持久化)
+    else targetDirName = username;                            // 登录用户私有目录
     return path.join(root, targetDirName);
+}
+// 归属判定:匿名(无 username/default)归 _local,其余归账号名
+function resolveOwner(username) {
+    return (username && username !== 'default') ? username : '_local';
 }
 // 辅助函数：生成可读且唯一的 ID/文件名
 function generateId(name, fallbackFilename) {
@@ -177,7 +183,7 @@ async function handleUpload(req, res) {
         const body = await readBody(req);
         const { filename, content, username, allowUnsafeVM } = JSON.parse(body);
         // 确定 owner 用于后续标识
-        const targetOwner = (username && username !== 'default') ? username : 'open';
+        const targetOwner = resolveOwner(username);
         // 检查权限限制 (针对公开源)
         if (targetOwner === 'open') {
             const auth = req.headers['x-frontend-auth'];
@@ -326,7 +332,7 @@ async function handleImport(req, res) {
                 return;
             }
         }
-        const targetOwner = (username && username !== 'default') ? username : 'open';
+        const targetOwner = resolveOwner(username);
         // 检查权限限制
         if (targetOwner === 'open') {
             const auth = req.headers['x-frontend-auth'];
@@ -392,23 +398,27 @@ async function handleImport(req, res) {
 async function handleList(req, res, username) {
     const openSources = [];
     const userSources = [];
-    // 1. 读取 Open 源
-    const openSourcesDir = getSourceDir('open'); // -> .../_open
-    const openMetaPath = path.join(openSourcesDir, 'sources.json');
-    if (fs.existsSync(openMetaPath)) {
-        try {
-            const parsedOpenSources = JSON.parse(fs.readFileSync(openMetaPath, 'utf-8'));
-            parsedOpenSources.forEach((s) => {
-                s.owner = 'open';
-                s.isPublic = true;
-                openSources.push(s);
-            });
+    // 1. 读取 Open 源(仅登录用户或管理员可见;匿名不下发服务器音源)
+    const isAdminReq = req.headers['x-frontend-auth'] === global.lx.config['frontend.password'];
+    const isLoggedIn = !!(username && username !== 'default');
+    if (isLoggedIn || isAdminReq) {
+        const openSourcesDir = getSourceDir('open'); // -> .../_open
+        const openMetaPath = path.join(openSourcesDir, 'sources.json');
+        if (fs.existsSync(openMetaPath)) {
+            try {
+                const parsedOpenSources = JSON.parse(fs.readFileSync(openMetaPath, 'utf-8'));
+                parsedOpenSources.forEach((s) => {
+                    s.owner = 'open';
+                    s.isPublic = true;
+                    openSources.push(s);
+                });
+            }
+            catch (e) { }
         }
-        catch (e) { }
     }
     // 2. 读取 User 源 (如果有)
     let userStates = {};
-    const targetStatesOwner = (username && username !== 'default') ? username : 'open';
+    const targetStatesOwner = resolveOwner(username);
     const statesDir = getSourceDir(targetStatesOwner);
     const userStatesPath = path.join(statesDir, 'states.json');
     if (fs.existsSync(userStatesPath)) {
@@ -425,6 +435,22 @@ async function handleList(req, res, username) {
                 const parsedUserSources = JSON.parse(fs.readFileSync(userMetaPath, 'utf-8'));
                 parsedUserSources.forEach((s) => {
                     s.owner = username;
+                    s.isPublic = false;
+                    userSources.push(s);
+                });
+            }
+            catch (e) { }
+        }
+    }
+    // 匿名本机本地源:未登录添加的自定义音源,持久化在 _local,归入"我的音源"
+    if (!username || username === 'default') {
+        const localDir = getSourceDir('_local');
+        const localMetaPath = path.join(localDir, 'sources.json');
+        if (fs.existsSync(localMetaPath)) {
+            try {
+                const parsedLocalSources = JSON.parse(fs.readFileSync(localMetaPath, 'utf-8'));
+                parsedLocalSources.forEach((s) => {
+                    s.owner = '_local';
                     s.isPublic = false;
                     userSources.push(s);
                 });
@@ -460,7 +486,7 @@ async function handleList(req, res, username) {
         return source;
     });
     // ===== 自定义合并后的排序逻辑 =====
-    let targetOwner = (username && username !== 'default') ? username : 'open';
+    let targetOwner = resolveOwner(username);
     let orderPath = path.join(getSourceDir(targetOwner), 'order.json');
     let order = [];
     if (!fs.existsSync(orderPath) && targetOwner !== 'open') {
@@ -508,7 +534,7 @@ async function handleToggle(req, res) {
         const body = await readBody(req);
         const { id, sourceId, enabled, username, allowUnsafeVM } = JSON.parse(body);
         const targetId = id || sourceId;
-        let targetOwner = (username && username !== 'default') ? username : 'open';
+        let targetOwner = resolveOwner(username);
         // 检查权限限制
         if (targetOwner === 'open') {
             const auth = req.headers['x-frontend-auth'];
@@ -650,7 +676,7 @@ async function handleReorder(req, res) {
         if (!Array.isArray(sourceIds)) {
             throw new Error('sourceIds must be an array');
         }
-        let targetOwner = (username && username !== 'default') ? username : 'open';
+        let targetOwner = resolveOwner(username);
         // 检查权限限制 (公开源排序)
         if (targetOwner === 'open') {
             const auth = req.headers['x-frontend-auth'];
@@ -731,7 +757,7 @@ async function handleDelete(req, res) {
         const { id, sourceId, username } = JSON.parse(body);
         const targetId = id || sourceId;
         // 查找逻辑同 Toggle
-        let targetOwner = (username && username !== 'default') ? username : 'open';
+        let targetOwner = resolveOwner(username);
         // 检查权限限制
         if (targetOwner === 'open') {
             const auth = req.headers['x-frontend-auth'];
@@ -805,7 +831,7 @@ async function handleUpdatePlatforms(req, res) {
         if (!targetId) {
             throw new Error('缺少音源ID');
         }
-        let targetOwner = (username && username !== 'default') ? username : 'open';
+        let targetOwner = resolveOwner(username);
         // 核心安全逻辑：如果是全局公开源且为 open 模式，需要验证管理员身份
         if (targetOwner === 'open') {
             const auth = req.headers['x-frontend-auth'];

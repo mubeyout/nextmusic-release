@@ -130,6 +130,18 @@ const mergeConfigFileEnv = (config) => {
     if (envLog.length)
         console.log(`Load config file env:\n  ${envLog.join('\n  ')}`);
 };
+// [1125 B22] 配置深合并:嵌套对象(如 license.enforce.registerRate)递归补齐默认值,避免实例 config.js 整段覆盖冲掉子段默认;数组/标量仍直接覆盖
+const isPlainConfigObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
+const deepMergeConfig = (base, override) => {
+    if (isPlainConfigObj(base) && isPlainConfigObj(override)) {
+        const out = { ...base };
+        for (const k of Object.keys(override)) {
+            out[k] = deepMergeConfig(base[k], override[k]);
+        }
+        return out;
+    }
+    return override;
+};
 const margeConfig = (p) => {
     let config;
     try {
@@ -145,7 +157,7 @@ const margeConfig = (p) => {
     for (const key of Object.keys(defaultConfig_1.default)) {
         // @ts-expect-error
         if (config[key] !== undefined)
-            newConfig[key] = config[key];
+            newConfig[key] = deepMergeConfig(defaultConfig_1.default[key], config[key]);
     }
     console.log('Load config: ' + p);
     if (newConfig.users.length) {

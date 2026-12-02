@@ -83,10 +83,12 @@ const songOut = (it) => ({
     name: it.name, singer: it.singer || "", album: it.album || "",
     interval: it.interval || "", quality: it.quality || "",
     filename: it.filename, subPath: it.subPath || "",
-    ext: it.ext || "", hasCover: !!it.hasCover, hasLyric: !!it.hasLyric || !!it.hasEmbedLyric,
+    ext: it.ext || "", hasCover: !!(it.hasCover || it.img || it.coverHttp || it.cover), hasLyric: !!it.hasLyric || !!it.hasEmbedLyric,
     mtime: it.mtime || 0, size: it.size || 0,
     // [v2.2 多源] 公共曲库歌曲行带源标注(前端副行「家庭NAS · 叶惠美」用);我的曲库条目无此二字段,形状不变
     ...(it.sourceId ? { sourceId: it.sourceId, sourceName: it.sourceName } : {}),
+    // [公共曲库刮削] 透传索引已存的封面直链(远程源历史补抓/在线匹配回填),供前端直显或后端封面代理透传
+    img: it.img || it.coverHttp || it.cover || "",
 });
 const albumOut = (al) => {
     const names = Array.from(al.artistNames);

@@ -2532,7 +2532,8 @@ const handleStartServer = async (port = 9527, ip = '127.0.0.1') => await new Pro
                             for (const [tk, sess] of userSessions) {
                                 if (sess.username !== username) continue;
                                 const oldType = sess.clientType;
-                                if (oldType === sessType || !oldType || !sessType) {
+                                // [1202 修] 只有两端型都明确且相同才互踢;任一端未标注一律保留,避免刷新/多端登录互相误杀
+                                if (sessType && oldType && oldType === sessType) {
                                     userSessions.delete(tk);
                                     evicted += 1;
                                 }

@@ -1,3 +1,5 @@
 .DS_Store
 ._*
 __MACOSX
+*.bak-*
+*.bak_*

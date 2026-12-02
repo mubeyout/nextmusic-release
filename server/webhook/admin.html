@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NextMusic 授权与订单管理</title>
+<style>
+  :root{
+    --bg:#0f1420; --card:#1a2233; --card2:#222c41; --line:#2e3a52;
+    --text:#e6ecf5; --muted:#8b98b0; --accent:#4c8dff; --ok:#35c48d; --warn:#e8a13a; --err:#e85d6a;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+  .hidden{display:none!important}
+  .wrap{max-width:1280px;margin:0 auto;padding:20px}
+  /* login */
+  .login{min-height:100vh;display:flex;align-items:center;justify-content:center}
+  .login-card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:32px;width:340px}
+  .login-card h1{font-size:18px;margin-bottom:6px}
+  .login-card p{color:var(--muted);font-size:13px;margin-bottom:18px}
+  .inp{background:var(--card2);border:1px solid var(--line);border-radius:8px;color:var(--text);padding:9px 12px;width:100%}
+  .inp:focus{outline:none;border-color:var(--accent)}
+  .btn{border:1px solid var(--line);background:var(--card2);color:var(--text);border-radius:8px;padding:8px 14px;cursor:pointer;font-size:13px}
+  .btn:hover{border-color:var(--accent)}
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .btn.danger{color:var(--err)}
+  .btn.mini{padding:4px 10px;font-size:12px;border-radius:6px}
+  .msg{margin-top:12px;font-size:13px;color:var(--err);min-height:18px}
+  /* header */
+  header.top{display:flex;align-items:center;justify-content:space-between;margin-bottom:18px}
+  header.top h1{font-size:18px}
+  header.top .sub{color:var(--muted);font-size:12px;margin-left:10px}
+  nav.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px}
+  nav.tabs button{background:var(--card);border:1px solid var(--line);color:var(--muted);border-radius:9px;padding:8px 16px;cursor:pointer;font-size:13px}
+  nav.tabs button.active{background:var(--accent);border-color:var(--accent);color:#fff}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:16px}
+  .card h3{font-size:14px;margin-bottom:12px}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{padding:9px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
+  th{color:var(--muted);font-weight:600;font-size:12px}
+  td.mono,th.mono{font-family:ui-monospace,Menlo,Consolas,monospace}
+  .badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px}
+  .badge.ok{background:rgba(53,196,141,.15);color:var(--ok)}
+  .badge.warn{background:rgba(232,161,58,.15);color:var(--warn)}
+  .badge.err{background:rgba(232,93,106,.15);color:var(--err)}
+  .badge.gray{background:rgba(139,152,176,.15);color:var(--muted)}
+  .muted{color:var(--muted)}
+  .form-row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+  .field{display:flex;flex-direction:column;gap:4px}
+  .field label{color:var(--muted);font-size:12px}
+  .checks{display:flex;gap:12px;flex-wrap:wrap}
+  .checks label{display:flex;align-items:center;gap:5px;color:var(--text);font-size:13px}
+  .empty{color:var(--muted);padding:24px 0;text-align:center}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px}
+  .kv{font-size:12px;color:var(--muted)}
+  .scroll{overflow-x:auto}
+  .detail{max-width:320px;word-break:break-all;color:var(--muted)}
+</style>
+</head>
+<body>
+
+<div id="login" class="login">
+  <div class="login-card">
+    <h1>NextMusic 管理后台</h1>
+    <p>授权码 · 设备绑定 · 吊销名单 · 订单流水 · 审计日志</p>
+    <input id="pwd" class="inp" type="password" placeholder="管理员密码" autocomplete="current-password">
+    <div style="margin-top:14px"><button class="btn primary" style="width:100%" onclick="doLogin()">登录</button></div>
+    <div id="login-msg" class="msg"></div>
+  </div>
+</div>
+
+<div id="app" class="wrap hidden">
+  <header class="top">
+    <div><h1>NextMusic 授权与订单管理<span class="sub">9526 · 离线本地数据</span></h1></div>
+    <button class="btn" onclick="logout()">退出</button>
+  </header>
+  <nav class="tabs" id="tabs"></nav>
+  <div id="view"></div>
+</div>
+
+<script>
+const PWD_KEY = 'nm9526.pwd';
+let META = { tiers: [], clientTypes: [], featureCodes: [] };
+let ACTIVE = 'orders';
+
+const TABS = [
+  { id: 'orders', label: '订单流水' },
+  { id: 'codes', label: '授权码' },
+  { id: 'bindings', label: '设备绑定' },
+  { id: 'revoked', label: '吊销名单' },
+  { id: 'audit', label: '审计日志' },
+  { id: 'users', label: '用户权益' },
+];
+
+function pwd() { return sessionStorage.getItem(PWD_KEY) || ''; }
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fmtTime(t) { if (!t) return '—'; const d = new Date(Number(t)); return isNaN(d) ? '—' : d.toLocaleString('zh-CN', { hour12: false }); }
+function tierName(id) { const t = META.tiers.find(x => x.id === id); return t ? t.name : (id || 'free'); }
+
+async function api(path, opts) {
+  opts = opts || {};
+  const headers = { 'x-frontend-auth': pwd() };
+  if (opts.body) headers['Content-Type'] = 'application/json';
+  const r = await fetch(path, { method: opts.method || 'GET', headers, body: opts.body || undefined });
+  if (r.status === 401 || r.status === 403) { sessionStorage.removeItem(PWD_KEY); showLogin(); throw new Error('未授权'); }
+  const j = await r.json().catch(() => ({ success: false }));
+  if (!j.success && r.status >= 400) throw new Error(j.message || ('HTTP ' + r.status));
+  return j;
+}
+
+async function doLogin() {
+  const v = document.getElementById('pwd').value.trim();
+  const msg = document.getElementById('login-msg');
+  try {
+    const r = await fetch('/api/admin/verify', { method: 'POST', headers: { 'x-frontend-auth': v } });
+    const j = await r.json();
+    if (j.success) { sessionStorage.setItem(PWD_KEY, v); showApp(); }
+    else { msg.textContent = '管理员密码验证失败'; }
+  } catch (e) { msg.textContent = '连接失败：' + e.message; }
+}
+function logout() { sessionStorage.removeItem(PWD_KEY); showLogin(); }
+
+function showLogin() {
+  document.getElementById('login').classList.remove('hidden');
+  document.getElementById('app').classList.add('hidden');
+}
+async function showApp() {
+  document.getElementById('login').classList.add('hidden');
+  document.getElementById('app').classList.remove('hidden');
+  await loadMeta();
+  renderTabs();
+  await loadActive();
+}
+
+function renderTabs() {
+  document.getElementById('tabs').innerHTML = TABS.map(t =>
+    `<button class="${t.id === ACTIVE ? 'active' : ''}" onclick="switchTab('${t.id}')">${t.label}</button>`).join('');
+}
+async function switchTab(id) { ACTIVE = id; renderTabs(); await loadActive(); }
+
+async function loadMeta() {
+  try { const j = await api('/api/admin/meta'); META = j.data || META; } catch (e) { /* 保留默认 */ }
+}
+
+async function loadActive() {
+  const view = document.getElementById('view');
+  try {
+    if (ACTIVE === 'orders') await renderOrders(view);
+    else if (ACTIVE === 'codes') await renderCodes(view);
+    else if (ACTIVE === 'bindings') await renderBindings(view);
+    else if (ACTIVE === 'revoked') await renderRevoked(view);
+    else if (ACTIVE === 'audit') await renderAudit(view);
+    else if (ACTIVE === 'users') await renderUsers(view);
+  } catch (e) { view.innerHTML = `<div class="card"><div class="empty">加载失败：${esc(e.message)}</div></div>`; }
+}
+
+/* ── 订单 ── */
+async function renderOrders(view) {
+  const j = await api('/api/admin/afdian/orders');
+  const list = j.data || [];
+  let rows = list.map(o => {
+    const paid = Number(o.status) === 1;
+    const statusBadge = paid ? '<span class="badge ok">已支付</span>' : `<span class="badge warn">状态 ${esc(o.status)}</span>`;
+    const shipBadge = o.processed ? '<span class="badge ok">已发货</span>' : '<span class="badge gray">未发货</span>';
+    const shipBtn = o.processed ? '' : `<button class="btn mini primary" onclick="shipOrder('${esc(o.outTradeNo)}')">补发授权码</button>`;
+    return `<tr>
+      <td class="mono">${esc(o.outTradeNo)}</td>
+      <td>${statusBadge}</td>
+      <td>${esc(tierName(o.mappedTier))}<div class="kv">${esc(o.mappedTier || '未映射')}</div></td>
+      <td>${esc(o.totalAmount || o.showAmount)}</td>
+      <td class="mono">${esc(o.redeemId || '—')}</td>
+      <td>${shipBadge}</td>
+      <td class="kv">${fmtTime(o.receivedAt)}<br>${esc(o.clientIp)}</td>
+      <td>${shipBtn}</td>
+    </tr>`;
+  }).join('');
+  view.innerHTML = `<div class="card"><h3>爱发电订单（${list.length}）</h3>
+    <div class="scroll"><table>
+      <thead><tr><th>订单号</th><th>状态</th><th>档位</th><th>金额</th><th>发货码</th><th>发货</th><th>时间 / IP</th><th>操作</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="8"><div class="empty">暂无订单</div></td></tr>'}</tbody>
+    </table></div></div>`;
+}
+async function shipOrder(no) {
+  if (!confirm('确认为订单 ' + no + ' 补发授权码？')) return;
+  try { await api('/api/admin/afdian/orders/ship', { method: 'POST', body: JSON.stringify({ outTradeNo: no }) }); await loadActive(); }
+  catch (e) { alert('补发失败：' + e.message); }
+}
+
+/* ── 授权码 ── */
+function tierOptions(sel) {
+  return META.tiers.map(t => `<option value="${t.id}" ${t.id === sel ? 'selected' : ''}>${esc(t.name)}（${t.id}）</option>`).join('');
+}
+function checkGroup(items, selected, all) {
+  const sel = new Set(selected || []);
+  return all.map(x => `<label><input type="checkbox" value="${esc(x)}" ${sel.has(x) ? 'checked' : ''}> ${esc(x)}</label>`).join('');
+}
+async function renderCodes(view) {
+  const j = await api('/api/admin/invite-codes');
+  const list = j.data || [];
+  const rows = list.map(c => {
+    const used = (c.uses || []).length;
+    const status = c.revoked ? '<span class="badge err">已作废</span>'
+      : used >= (c.maxUses || 1) ? '<span class="badge gray">已用完</span>'
+      : '<span class="badge ok">未使用</span>';
+    const who = used ? ' · ' + esc((c.uses[used - 1] || {}).username || '') : '';
+    const acts = c.revoked ? '' : `<button class="btn mini danger" onclick="revokeCode('${esc(c.code)}')">作废</button>`;
+    return `<tr>
+      <td class="mono">${esc(c.code)}</td>
+      <td>${esc(tierName(c.plan))}<div class="kv">${c.planExpireAt ? '到期 ' + fmtTime(c.planExpireAt) : (c.plan && c.plan !== 'free' ? '终身' : '普通注册码')}</div></td>
+      <td>${used}/${c.maxUses || 1}</td>
+      <td class="detail">${esc(c.note || '')}<div class="kv">${esc(c.orderRef || '')}</div></td>
+      <td>${status}</td>
+      <td class="kv">${fmtTime(c.createdAt)}${who}</td>
+      <td>${acts}</td>
+    </tr>`;
+  }).join('');
+  view.innerHTML = `
+    <div class="card"><h3>生成授权码</h3>
+      <div class="form-row">
+        <div class="field"><label>数量（1–50）</label><input id="code-count" class="inp" type="number" min="1" max="50" value="1" style="width:90px"></div>
+        <div class="field"><label>档位</label><select id="code-plan" class="inp">${tierOptions('free')}</select></div>
+        <div class="field"><label>备注</label><input id="code-note" class="inp" style="width:180px" placeholder="可选"></div>
+      </div>
+      <div class="form-row"><div class="field"><label>端型</label><div class="checks" id="code-clienttypes">${checkGroup([], [], META.clientTypes)}</div></div></div>
+      <div class="form-row"><div class="field"><label>追加权益码</label><div class="checks" id="code-entitlements">${checkGroup([], [], META.featureCodes)}</div></div></div>
+      <button class="btn primary" onclick="createCodes()">生成</button>
+    </div>
+    <div class="card"><h3>授权码列表（${list.length}）</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>码</th><th>档位 / 时效</th><th>用量</th><th>备注 / 订单</th><th>状态</th><th>创建</th><th>操作</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="7"><div class="empty">暂无授权码</div></td></tr>'}</tbody>
+      </table></div></div>`;
+}
+function checkedValues(id) {
+  return Array.from(document.querySelectorAll('#' + id + ' input:checked')).map(i => i.value);
+}
+async function createCodes() {
+  const body = {
+    count: parseInt(document.getElementById('code-count').value, 10) || 1,
+    plan: document.getElementById('code-plan').value,
+    note: document.getElementById('code-note').value.trim(),
+    clientTypes: checkedValues('code-clienttypes'),
+    entitlements: checkedValues('code-entitlements'),
+  };
+  try { await api('/api/admin/invite-codes', { method: 'POST', body: JSON.stringify(body) }); await loadActive(); }
+  catch (e) { alert('生成失败：' + e.message); }
+}
+async function revokeCode(code) {
+  if (!confirm('确认作废授权码 ' + code + '？')) return;
+  try { await api('/api/admin/invite-codes/revoke', { method: 'POST', body: JSON.stringify({ code }) }); await loadActive(); }
+  catch (e) { alert('作废失败：' + e.message); }
+}
+
+/* ── 设备绑定 ── */
+async function renderBindings(view) {
+  const j = await api('/api/admin/license/bindings');
+  const list = j.data || [];
+  const rows = list.map(b => `<tr>
+    <td class="mono detail">${esc(b.licenseKey)}</td>
+    <td>${esc(b.username || '—')}</td>
+    <td class="mono">${esc(b.deviceId)}</td>
+    <td>${esc(b.clientType || '—')}</td>
+    <td class="kv">绑定 ${fmtTime(b.boundAt)}<br>在线 ${fmtTime(b.lastSeenAt)}</td>
+    <td><button class="btn mini danger" onclick="unbind('${esc(b.licenseKey)}','${esc(b.deviceId)}')">解绑</button></td>
+  </tr>`).join('');
+  view.innerHTML = `<div class="card"><h3>设备绑定（${list.length}）</h3>
+    <div class="scroll"><table>
+      <thead><tr><th>授权码 / 密钥</th><th>账号</th><th>设备 ID</th><th>端型</th><th>时间</th><th>操作</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="6"><div class="empty">暂无绑定</div></td></tr>'}</tbody>
+    </table></div></div>`;
+}
+async function unbind(lk, di) {
+  if (!confirm('确认解除该设备绑定？')) return;
+  try { await api('/api/admin/license/bindings', { method: 'DELETE', body: JSON.stringify({ licenseKey: lk, deviceId: di }) }); await loadActive(); }
+  catch (e) { alert('解绑失败：' + e.message); }
+}
+
+/* ── 吊销名单 ── */
+async function renderRevoked(view) {
+  const j = await api('/api/admin/license/revoked');
+  const list = j.data || [];
+  const kindLabel = { licenseKey: '密钥', code: '授权码', username: '账号' };
+  const rows = list.map(r => `<tr>
+    <td><span class="badge gray">${esc(kindLabel[r.kind] || r.kind)}</span></td>
+    <td class="mono detail">${esc(r.key)}</td>
+    <td class="detail">${esc(r.reason || '')}</td>
+    <td class="kv">${fmtTime(r.revokedAt)}<br>${esc(r.revokedBy)}</td>
+    <td><button class="btn mini danger" onclick="removeRevoked('${esc(r.key)}','${esc(r.kind)}')">移除</button></td>
+  </tr>`).join('');
+  view.innerHTML = `
+    <div class="card"><h3>新增吊销</h3>
+      <div class="form-row">
+        <div class="field"><label>类型</label>
+          <select id="rev-kind" class="inp">
+            <option value="licenseKey">密钥</option><option value="code">授权码</option><option value="username">账号</option>
+          </select></div>
+        <div class="field"><label>标识</label><input id="rev-key" class="inp" style="width:220px" placeholder="密钥 / 码 / 用户名"></div>
+        <div class="field"><label>原因</label><input id="rev-reason" class="inp" style="width:200px" placeholder="可选"></div>
+      </div>
+      <button class="btn primary" onclick="addRevoked()">加入吊销</button>
+    </div>
+    <div class="card"><h3>吊销名单（${list.length}）</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>类型</th><th>标识</th><th>原因</th><th>时间 / 操作人</th><th>操作</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="5"><div class="empty">暂无吊销记录</div></td></tr>'}</tbody>
+      </table></div></div>`;
+}
+async function addRevoked() {
+  const body = { kind: document.getElementById('rev-kind').value, key: document.getElementById('rev-key').value.trim(), reason: document.getElementById('rev-reason').value.trim() };
+  try { await api('/api/admin/license/revoked', { method: 'POST', body: JSON.stringify(body) }); await loadActive(); }
+  catch (e) { alert('加入失败：' + e.message); }
+}
+async function removeRevoked(key, kind) {
+  if (!confirm('确认从吊销名单移除？')) return;
+  try { await api('/api/admin/license/revoked', { method: 'DELETE', body: JSON.stringify({ key, kind }) }); await loadActive(); }
+  catch (e) { alert('移除失败：' + e.message); }
+}
+
+/* ── 审计 ── */
+async function renderAudit(view) {
+  const j = await api('/api/admin/license/audit');
+  const list = j.data || [];
+  const rows = list.map(e => `<tr>
+    <td class="kv">${fmtTime(e.at)}</td>
+    <td class="mono">${esc(e.action)}</td>
+    <td>${esc(e.actor)}</td>
+    <td>${esc(e.username || '—')}</td>
+    <td class="detail">${esc(e.detail)}</td>
+  </tr>`).join('');
+  view.innerHTML = `<div class="card"><h3>审计日志（${list.length}，倒序）</h3>
+    <div class="scroll"><table>
+      <thead><tr><th>时间</th><th>动作</th><th>操作人</th><th>账号</th><th>明细</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="5"><div class="empty">暂无审计记录</div></td></tr>'}</tbody>
+    </table></div></div>`;
+}
+
+/* ── 用户权益 ── */
+async function renderUsers(view) {
+  const j = await api('/api/admin/users');
+  const list = j.data || [];
+  const rows = list.map(u => {
+    const planBadge = u.expired ? '<span class="badge warn">已到期</span>' : `<span class="badge ${u.plan === 'free' ? 'gray' : 'ok'}">${esc(u.tierName || u.plan)}</span>`;
+    return `<tr>
+      <td>${esc(u.name)}</td>
+      <td>${planBadge}</td>
+      <td class="kv">${u.planExpireAt ? fmtTime(u.planExpireAt) : '—'}</td>
+      <td class="detail">${(u.clientTypes || []).map(esc).join(', ') || '—'}</td>
+      <td class="detail">${(u.features || []).map(esc).join(', ') || '—'}</td>
+      <td class="mono detail">${esc(u.licenseKey || '—')}</td>
+      <td class="kv">${esc(u.orderRef || '—')}</td>
+    </tr>`;
+  }).join('');
+  view.innerHTML = `<div class="card"><h3>用户权益（${list.length}）</h3>
+    <div class="scroll"><table>
+      <thead><tr><th>账号</th><th>档位</th><th>到期</th><th>端型</th><th>权益</th><th>密钥</th><th>订单号</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="7"><div class="empty">暂无用户</div></td></tr>'}</tbody>
+    </table></div></div>`;
+}
+
+// 入口：已有登录态直接进
+if (pwd()) { showApp().catch(() => showLogin()); } else { showLogin(); }
+document.getElementById('pwd').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
+</script>
+</body>
+</html>
